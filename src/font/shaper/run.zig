@@ -4,8 +4,20 @@ const Allocator = std.mem.Allocator;
 const font = @import("../main.zig");
 const shape = @import("../shape.zig");
 const terminal = @import("../../terminal/main.zig");
+const itijah = @import("itijah");
 const autoHash = std.hash.autoHash;
 const Hasher = std.hash.Wyhash;
+const VisualRun = itijah.VisualRun;
+
+/// Classify a codepoint by bidi strength.
+/// Returns null for neutrals (spaces/punctuation).
+fn codepointIsRtl(cp: u32) ?bool {
+    return switch (itijah.unicode.bidiClass(@intCast(cp))) {
+        .right_to_left, .right_to_left_arabic => true,
+        .left_to_right, .european_number, .arabic_number => false,
+        else => null,
+    };
+}
 
 /// A single text run. A text run is only valid for one Shaper instance and
 /// until the next run is created. A text run never goes across multiple
@@ -36,13 +48,37 @@ pub const TextRun = struct {
 
     /// The font index to use for the glyphs of this run.
     font_index: font.Collection.Index,
+
+    /// Whether this run is RTL according to visual runs from the bidi resolver.
+    rtl: bool = false,
 };
 
 /// RunIterator is an iterator that yields text runs.
 pub const RunIterator = struct {
     hooks: font.Shaper.RunIteratorHook,
     opts: shape.RunOptions,
+    // Visual cursor within the trimmed row.
     i: usize = 0,
+    // Cached row layout derived once per iterator.
+    // layout's slices (and visual_runs, which aliases layout.runs) are owned
+    // by the shaper's bidi scratch (hooks.bidiScratch()); they are valid
+    // until the NEXT resolveRowLayout on the same shaper. Exactly one
+    // RunIterator is live per shaper at a time (each iterator is dropped
+    // before the next is created), which is what makes this safe.
+    layout_ready: bool = false,
+    max: usize = 0,
+    // Only defined when layout_ready and !layout_is_identity.
+    layout: font.bidi.Layout = undefined,
+    visual_runs: []const VisualRun = &.{},
+    // Monotone cursor into visual_runs. `next` queries visual columns in
+    // non-decreasing order, so lookups resume from the last matched run
+    // instead of rescanning the whole list (O(1) amortized per query).
+    run_idx: usize = 0,
+    // LTR fast path: when set, the row needs no bidi reordering, so
+    // `visualRunAt` synthesizes a single identity run covering the whole row.
+    // This avoids both the UAX #9 pass and a self-referential slice into the
+    // iterator.
+    layout_is_identity: bool = false,
 
     pub fn next(self: *RunIterator, alloc: Allocator) !?TextRun {
         const slice = &self.opts.cells;
@@ -50,257 +86,359 @@ pub const RunIterator = struct {
         const graphemes: []const []const u21 = slice.items(.grapheme);
         const styles: []const terminal.Style = slice.items(.style);
 
-        // Trim the right side of a row that might be empty
-        const max: usize = max: {
-            for (0..cells.len) |i| {
-                const rev_i = cells.len - i - 1;
-                if (!cells[rev_i].isEmpty()) break :max rev_i + 1;
-            }
+        if (!self.layout_ready) try self.resolveRowLayout(alloc, cells);
+        if (self.max == 0) return null;
 
-            break :max 0;
-        };
+        // We're over at the max.
+        if (self.i >= self.max) return null;
 
-        // Invisible cells don't have any glyphs rendered,
-        // so we explicitly skip them in the shaping process.
-        while (self.i < max and
-            (cells[self.i].hasStyling() and
-                styles[self.i].flags.invisible)) self.i += 1;
+        // Invisible cells don't have any glyphs rendered, so we skip them.
+        while (self.i < self.max) {
+            _ = self.visualRunAt(self.i) orelse break;
+            const logical_i = self.logicalFor(self.i);
+            if (!(cells[logical_i].hasStyling() and styles[logical_i].flags.invisible)) break;
+            self.i += 1;
+        }
+        if (self.i >= self.max) return null;
 
-        // We're over at the max
-        if (self.i >= max) return null;
+        while (self.i < self.max) {
+            const bidi_run = self.visualRunAt(self.i) orelse return null;
+            const bidi_run_start: usize = @intCast(bidi_run.visual_start);
+            const bidi_run_end: usize = bidi_run_start + @as(usize, @intCast(bidi_run.len));
+            assert(self.i >= bidi_run_start and self.i < bidi_run_end);
 
-        // Track the font for our current run
-        var current_font: font.Collection.Index = .{};
+            // Track the font for our current run.
+            var current_font: font.Collection.Index = .{};
+            var have_font = false;
 
-        // Allow the hook to prepare
-        self.hooks.prepare();
+            const rtl = bidi_run.is_rtl;
 
-        // Initialize our hash for this run.
-        var hasher = Hasher.init(0);
+            // Memo of per-cell font resolutions, filled by the visual-order
+            // boundary scan below and read back by the logical-order content
+            // pass, indexed by visual offset (j - self.i).
+            const scratch = self.hooks.bidiScratch();
+            scratch.font_infos.clearRetainingCapacity();
 
-        // Let's get our style that we'll expect for the run.
-        const style: terminal.Style = if (cells[self.i].hasStyling()) styles[self.i] else .{};
+            // Style is anchored to the first visual cell in this candidate run.
+            const start_logical = self.logicalFor(self.i);
+            const style: terminal.Style = if (cells[start_logical].hasStyling())
+                styles[start_logical]
+            else
+                .{};
+            const run_font_style = fontStyleForStyle(style);
 
-        // Go through cell by cell and accumulate while we build our run.
-        var j: usize = self.i;
-        while (j < max) : (j += 1) {
-            // Use relative cluster positions (offset from run start) to make
-            // the shaping cache position-independent. This ensures that runs
-            // with identical content but different starting positions in the
-            // row produce the same hash, enabling cache reuse.
-            const cluster = j - self.i;
-            const cell: *const terminal.page.Cell = &cells[j];
+            // Find the run boundary in visual order.
+            var j: usize = self.i;
+            while (j < bidi_run_end) : (j += 1) {
+                const logical_j = self.logicalFor(j);
+                const cell: *const terminal.page.Cell = &cells[logical_j];
 
-            // If we have a selection and we're at a boundary point, then
-            // we break the run here.
-            if (self.opts.selection) |bounds| {
-                if (j > self.i) {
-                    if (bounds[0] > 0 and j == bounds[0]) break;
-                    if (bounds[1] > 0 and j == bounds[1] + 1) break;
+                // Spacers are skipped before any break checks so a run
+                // boundary can never separate a wide head from its tail (they
+                // are atomic in the bidi layout — see
+                // font.bidi.resolveRowLayoutScratch).
+                switch (cell.wide) {
+                    .narrow, .wide => {},
+                    .spacer_head, .spacer_tail => {
+                        // Placeholder keeps font_infos indexed by visual offset; pass 2
+                        // skips spacers at the same positions and never reads it.
+                        try scratch.font_infos.append(alloc, .{ .idx = current_font });
+                        continue;
+                    },
                 }
-            }
 
-            // If we're a spacer, then we ignore it
-            switch (cell.wide) {
-                .narrow, .wide => {},
-                .spacer_head, .spacer_tail => continue,
-            }
-
-            // If our cell attributes are changing, then we split the run.
-            // This prevents a single glyph for ">=" to be rendered with
-            // one color when the two components have different styling.
-            if (j > self.i) style: {
-                const prev_cell = cells[j - 1];
-
-                // If the prev cell and this cell are both plain
-                // codepoints then we check if they are commonly "bad"
-                // ligatures and spit the run if they are.
-                if (prev_cell.content_tag == .codepoint and
-                    cell.content_tag == .codepoint)
-                {
-                    const prev_cp = prev_cell.codepoint();
-                    switch (prev_cp) {
-                        // fl, fi
-                        'f' => {
-                            const cp = cell.codepoint();
-                            if (cp == 'l' or cp == 'i') break;
-                        },
-
-                        // st
-                        's' => {
-                            const cp = cell.codepoint();
-                            if (cp == 't') break;
-                        },
-
-                        else => {},
+                // If we have a selection and we're at a boundary point, then
+                // we break the run here. The selection bounds are LOGICAL
+                // columns, so we compare them against the logical index of the
+                // current visual cell; on a bidi row visual and logical order
+                // differ. (A selection that straddles a direction boundary is
+                // not logically contiguous; we split at the logical edge, which
+                // is correct within a single directional run.)
+                if (self.opts.selection) |bounds| {
+                    if (j > self.i) {
+                        if (bounds[0] > 0 and logical_j == bounds[0]) break;
+                        if (bounds[1] > 0 and logical_j == bounds[1] + 1) break;
                     }
                 }
 
-                // If the style is exactly the change then fast path out.
-                if (prev_cell.style_id == cell.style_id) break :style;
+                // If our cell attributes are changing, then we split the run.
+                // This prevents a single glyph for ">=" to be rendered with
+                // one color when the two components have different styling.
+                if (j > self.i) style_change: {
+                    const prev_logical = self.logicalFor(j - 1);
+                    const prev_cell = cells[prev_logical];
 
-                // The style is different. We allow differing background
-                // styles but any other change results in a new run.
-                const c1 = comparableStyle(style);
-                const c2 = comparableStyle(if (cell.hasStyling()) styles[j] else .{});
-                if (!c1.eql(c2)) break;
-            }
+                    // If the prev cell and this cell are both plain
+                    // codepoints then we check if they are commonly "bad"
+                    // ligatures and split the run if they are.
+                    if (prev_cell.content_tag == .codepoint and
+                        cell.content_tag == .codepoint)
+                    {
+                        const prev_cp = prev_cell.codepoint();
+                        switch (prev_cp) {
+                            // fl, fi
+                            'f' => {
+                                const cp = cell.codepoint();
+                                if (cp == 'l' or cp == 'i') break;
+                            },
 
-            // Text runs break when font styles change so we need to get
-            // the proper style.
-            const font_style: font.Style = style: {
-                if (style.flags.bold) {
-                    if (style.flags.italic) break :style .bold_italic;
-                    break :style .bold;
-                }
+                            // st
+                            's' => {
+                                const cp = cell.codepoint();
+                                if (cp == 't') break;
+                            },
 
-                if (style.flags.italic) break :style .italic;
-                break :style .regular;
-            };
-
-            // Determine the presentation format for this glyph.
-            const presentation: ?font.Presentation = if (cell.hasGrapheme()) p: {
-                // We only check the FIRST codepoint because I believe the
-                // presentation format must be directly adjacent to the codepoint.
-                const cps = graphemes[j];
-                assert(cps.len > 0);
-                if (cps[0] == 0xFE0E) break :p .text;
-                if (cps[0] == 0xFE0F) break :p .emoji;
-                break :p null;
-            } else emoji: {
-                // If we're not a grapheme, our individual char could be
-                // an emoji so we want to check if we expect emoji presentation.
-                // The font grid indexForCodepoint we use below will do this
-                // automatically.
-                break :emoji null;
-            };
-
-            // If our cursor is on this line then we break the run around the
-            // cursor. This means that any row with a cursor has at least
-            // three breaks: before, exactly the cursor, and after.
-            //
-            // We do not break a cell that is exactly the grapheme. If there
-            // are cells following that contain joiners, we allow those to
-            // break. This creates an effect where hovering over an emoji
-            // such as a skin-tone emoji is fine, but hovering over the
-            // joiners will show the joiners allowing you to modify the
-            // emoji.
-            if (!cell.hasGrapheme()) {
-                if (self.opts.cursor_x) |cursor_x| {
-                    // Exactly: self.i is the cursor and we iterated once. This
-                    // means that we started exactly at the cursor and did at
-                    // exactly one iteration. Why exactly one? Because we may
-                    // start at our cursor but do many if our cursor is exactly
-                    // on an emoji.
-                    if (self.i == cursor_x and j == self.i + 1) break;
-
-                    // Before: up to and not including the cursor. This means
-                    // that we started before the cursor (self.i < cursor_x)
-                    // and j is now at the cursor meaning we haven't yet processed
-                    // the cursor.
-                    if (self.i < cursor_x and j == cursor_x) {
-                        assert(j > 0);
-                        break;
+                            else => {},
+                        }
                     }
 
-                    // After: after the cursor. We don't need to do anything
-                    // special, we just let the run complete.
+                    // If the style is exactly the change then fast path out.
+                    if (prev_cell.style_id == cell.style_id) break :style_change;
+                    // The style is different. We allow differing background
+                    // styles but any other change results in a new run.
+                    const c1 = comparableStyle(style);
+                    const c2 = comparableStyle(if (cell.hasStyling()) styles[logical_j] else .{});
+                    if (!c1.eql(c2)) break;
                 }
-            }
 
-            // We need to find a font that supports this character. If
-            // there are additional zero-width codepoints (to form a single
-            // grapheme, i.e. combining characters), we need to find a font
-            // that supports all of them.
-            const font_info: struct {
-                idx: font.Collection.Index,
-                fallback: ?u32 = null,
-            } = font_info: {
-                // If we find a font that supports this entire grapheme
-                // then we use that.
-                if (try self.indexForCell(
+                // Determine the presentation format for this glyph.
+                const presentation = presentationForCell(cell, graphemes[logical_j]);
+
+                // If our cursor is on this line then we break the run around
+                // the cursor. cursor_x is a LOGICAL column, so we isolate the
+                // cell whose logical index is cursor_x (start_logical is the
+                // logical index of the run's first visual cell). On an LTR row
+                // logical == visual, so this reduces to the original checks.
+                if (!cell.hasGrapheme()) {
+                    if (self.opts.cursor_x) |cursor_x| {
+                        if (start_logical == cursor_x and j == self.i + 1) break;
+                        if (start_logical != cursor_x and logical_j == cursor_x) {
+                            assert(j > 0);
+                            break;
+                        }
+                    }
+                }
+
+                const font_info = try self.resolveFontInfo(
                     alloc,
                     cell,
-                    graphemes[j],
-                    font_style,
+                    graphemes[logical_j],
+                    run_font_style,
                     presentation,
-                )) |idx| break :font_info .{ .idx = idx };
+                );
 
-                // Otherwise we need a fallback character. Prefer the
-                // official replacement character.
-                if (try self.opts.grid.getIndex(
-                    alloc,
-                    0xFFFD, // replacement char
-                    font_style,
-                    presentation,
-                )) |idx| break :font_info .{ .idx = idx, .fallback = 0xFFFD };
+                // Memoize by visual offset (j - self.i) so the logical-order
+                // content pass below can reuse the resolution instead of
+                // repeating the grid lookup. The selection/style/cursor
+                // `break`s all sit BEFORE the resolution above and leave no
+                // entry; the font-change `break` below sits AFTER this append,
+                // so it can leave one trailing entry past the run end, which
+                // pass 2 never reads (it reads only offsets < j - self.i).
+                // Spacer cells `continue` above with a placeholder entry to
+                // keep the alignment.
+                try scratch.font_infos.append(alloc, font_info);
 
-                // Fallback to space
-                if (try self.opts.grid.getIndex(
-                    alloc,
-                    ' ',
-                    font_style,
-                    presentation,
-                )) |idx| break :font_info .{ .idx = idx, .fallback = ' ' };
+                if (!have_font) {
+                    current_font = font_info.idx;
+                    have_font = true;
+                }
 
-                // We can't render at all. This is a bug, we should always
-                // have a font that can render a space.
-                unreachable;
-            };
-
-            //log.warn("char={x} info={}", .{ cell.char, font_info });
-            if (j == self.i) current_font = font_info.idx;
-
-            // If our fonts are not equal, then we're done with our run.
-            if (font_info.idx != current_font) break;
-
-            // If we're a fallback character, add that and continue; we
-            // don't want to add the entire grapheme.
-            if (font_info.fallback) |cp| {
-                try self.addCodepoint(&hasher, cp, @intCast(cluster));
-                continue;
-            }
-
-            // If we're a Kitty unicode placeholder then we add a blank.
-            if (cell.codepoint() == terminal.kitty.graphics.unicode.placeholder) {
-                try self.addCodepoint(&hasher, ' ', @intCast(cluster));
-                continue;
-            }
-
-            // Add all the codepoints for our grapheme
-            try self.addCodepoint(
-                &hasher,
-                if (cell.codepoint() == 0) ' ' else cell.codepoint(),
-                @intCast(cluster),
-            );
-            if (cell.hasGrapheme()) {
-                for (graphemes[j]) |cp| {
-                    // Do not send presentation modifiers
-                    if (cp == 0xFE0E or cp == 0xFE0F) continue;
-                    try self.addCodepoint(&hasher, cp, @intCast(cluster));
+                // If our fonts are not equal, then we're done with our run.
+                if (font_info.idx != current_font) {
+                    // Neutral-merge is RTL-only: within an RTL run, spaces/punctuation
+                    // between Arabic words would otherwise split the run at every
+                    // neutral. LTR keeps upstream behavior: any font change splits.
+                    const is_neutral_in_current_font = rtl and neutral: {
+                        const cp = cell.codepoint();
+                        break :neutral cp != 0 and
+                            codepointIsRtl(cp) == null and
+                            self.opts.grid.hasCodepoint(current_font, cp, presentation);
+                    };
+                    if (!is_neutral_in_current_font) break;
                 }
             }
+
+            // Defensive: ensure forward progress.
+            if (j == self.i) {
+                self.i += 1;
+                continue;
+            }
+
+            // A run with only spacer cells can occur in edge cases; skip it.
+            if (!have_font) {
+                self.i = j;
+                continue;
+            }
+
+            // The logical extent covered by the visual slice [self.i, j).
+            // Derived from the post-processed maps (not per-run arithmetic)
+            // so it agrees with the wide-pair fix; within one visual run the
+            // covered logical indices are contiguous, so min/max is exact.
+            var logical_start: usize = std.math.maxInt(usize);
+            var logical_end: usize = 0; // exclusive
+            for (self.i..j) |vi| {
+                const li = self.logicalFor(vi);
+                logical_start = @min(logical_start, li);
+                logical_end = @max(logical_end, li + 1);
+            }
+
+            // Prepare the shaping backend and build the run contents in LOGICAL
+            // order for shaping correctness.
+            self.hooks.prepare();
+            defer self.hooks.finalize();
+
+            var hasher = Hasher.init(0);
+            for (logical_start..logical_end) |logical_j| {
+                const visual_idx = self.visualFor(logical_j);
+                const cluster: u32 = @intCast(visual_idx - self.i);
+                const cell: *const terminal.page.Cell = &cells[logical_j];
+
+                switch (cell.wide) {
+                    .narrow, .wide => {},
+                    .spacer_head, .spacer_tail => continue,
+                }
+
+                const presentation = presentationForCell(cell, graphemes[logical_j]);
+
+                // Read the font resolved by pass 1 (memo indexed by visual
+                // offset) instead of repeating the grid lookup.
+                const font_info = scratch.font_infos.items[visual_idx - self.i];
+
+                if (font_info.idx != current_font) {
+                    // Neutral-merge is RTL-only; see the matching check in
+                    // the boundary-finding pass above.
+                    const is_neutral_in_current_font = rtl and neutral: {
+                        const cp = cell.codepoint();
+                        break :neutral cp != 0 and
+                            codepointIsRtl(cp) == null and
+                            self.opts.grid.hasCodepoint(current_font, cp, presentation);
+                    };
+                    if (!is_neutral_in_current_font) continue;
+                }
+
+                // If we're a fallback character and that fallback is in the
+                // current run font, add it directly.
+                if (font_info.fallback) |cp| {
+                    // Only use fallback glyph if it comes from the run font.
+                    if (font_info.idx == current_font) {
+                        try self.addCodepoint(&hasher, cp, cluster);
+                        continue;
+                    }
+                }
+
+                // If we're a Kitty unicode placeholder then we add a blank.
+                if (cell.codepoint() == terminal.kitty.graphics.unicode.placeholder) {
+                    try self.addCodepoint(&hasher, ' ', cluster);
+                    continue;
+                }
+
+                // Add all the codepoints for our grapheme.
+                try self.addCodepoint(
+                    &hasher,
+                    if (cell.codepoint() == 0) ' ' else cell.codepoint(),
+                    cluster,
+                );
+                if (cell.hasGrapheme()) {
+                    for (graphemes[logical_j]) |cp| {
+                        // Do not send presentation modifiers.
+                        if (cp == 0xFE0E or cp == 0xFE0F) continue;
+                        try self.addCodepoint(&hasher, cp, cluster);
+                    }
+                }
+            }
+
+            // Add our length to the hash as an additional mechanism to avoid collisions.
+            autoHash(&hasher, j - self.i);
+            autoHash(&hasher, current_font);
+            autoHash(&hasher, rtl);
+
+            const run_offset = self.i;
+            self.i = j;
+
+            return .{
+                .hash = hasher.final(),
+                .offset = @intCast(run_offset),
+                .cells = @intCast(j - run_offset),
+                .grid = self.opts.grid,
+                .font_index = current_font,
+                .rtl = rtl,
+            };
         }
 
-        // Finalize our buffer
-        self.hooks.finalize();
+        return null;
+    }
 
-        // Add our length to the hash as an additional mechanism to avoid collisions
-        autoHash(&hasher, j - self.i);
+    fn resolveRowLayout(
+        self: *RunIterator,
+        alloc: Allocator,
+        cells: []const terminal.page.Cell,
+    ) !void {
+        self.layout_ready = true;
+        self.max = font.bidi.rowLen(cells);
 
-        // Add our font index
-        autoHash(&hasher, current_font);
-
-        // Move our cursor. Must defer since we use self.i below.
-        defer self.i = j;
-
-        return .{
-            .hash = hasher.final(),
-            .offset = @intCast(self.i),
-            .cells = @intCast(j - self.i),
-            .grid = self.opts.grid,
-            .font_index = current_font,
+        // Fast path: empty rows and rows with no character that can trigger
+        // bidi reordering take the identity path, where visual order equals
+        // logical order and `visualRunAt` synthesizes a single identity run.
+        // This is the common ASCII/Latin case and skips the UAX #9 pass and
+        // its per-row allocation.
+        //
+        // resolveRowLayoutScratch is the single shared resolver (LTR
+        // paragraph base, trimming, fast-path threshold), so the cursor and
+        // mouse mappings in font.bidi always agree with what the shaper
+        // produces. Its buffers live in the shaper's reusable bidi scratch,
+        // so a bidi row costs no per-row allocation in steady state.
+        if (self.max == 0) {
+            self.layout_is_identity = true;
+            return;
+        }
+        self.layout = (try font.bidi.resolveRowLayoutScratch(
+            self.hooks.bidiScratch(),
+            alloc,
+            cells,
+        )) orelse {
+            self.layout_is_identity = true;
+            return;
         };
+        self.visual_runs = self.layout.runs;
+    }
+
+    /// The resolved layout for this row, or null on the identity fast path.
+    /// Valid while this iterator is live (see the layout lifetime comment on
+    /// the fields above).
+    pub fn rowLayout(self: *const RunIterator) ?font.bidi.Layout {
+        if (!self.layout_ready or self.layout_is_identity) return null;
+        return self.layout;
+    }
+
+    /// Map a visual column to the logical column it draws, via the
+    /// post-processed row layout. Identity on the fast path.
+    inline fn logicalFor(self: *const RunIterator, visual_index: usize) usize {
+        if (self.layout_is_identity) return visual_index;
+        return @intCast(self.layout.v_to_l[visual_index]);
+    }
+
+    /// Inverse of `logicalFor`.
+    inline fn visualFor(self: *const RunIterator, logical_index: usize) usize {
+        if (self.layout_is_identity) return logical_index;
+        return @intCast(self.layout.l_to_v[logical_index]);
+    }
+
+    /// The visual run covering the given visual column, or null if none. On the
+    /// LTR fast path this synthesizes a single identity run spanning the row
+    /// rather than storing a slice into the iterator itself.
+    fn visualRunAt(self: *RunIterator, visual_index: usize) ?VisualRun {
+        if (self.layout_is_identity) {
+            if (visual_index >= self.max) return null;
+            return .{
+                .visual_start = 0,
+                .logical_start = 0,
+                .len = @intCast(self.max),
+                .is_rtl = false,
+            };
+        }
+        const idx = advanceRunIndex(self.visual_runs, self.run_idx, visual_index) orelse return null;
+        self.run_idx = idx;
+        return self.visual_runs[idx];
     }
 
     fn addCodepoint(self: *RunIterator, hasher: anytype, cp: u32, cluster: u32) !void {
@@ -354,8 +492,12 @@ pub const RunIterator = struct {
             const idx = if (i == 0) primary else idx: {
                 const cp = graphemes[i - 1];
 
-                // Ignore Emoji ZWJs
-                if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue :candidate;
+                // Ignore variation selectors and the ZWNJ/ZWJ joiner controls.
+                // ZWNJ is common in Persian (e.g. "می‌کند"); fonts rarely carry
+                // a glyph for it, so requiring coverage would drop the whole
+                // grapheme to the replacement character. It is still passed
+                // to the shaper for correct joining behavior.
+                if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200C or cp == 0x200D) continue :candidate;
 
                 // We explicitly do not require the additional grapheme components
                 // to support the base presentation, since it is common for emoji
@@ -371,8 +513,8 @@ pub const RunIterator = struct {
 
             if (!self.opts.grid.hasCodepoint(idx, primary_cp, presentation)) continue;
             for (graphemes) |cp| {
-                // Ignore Emoji ZWJs
-                if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue;
+                // Ignore variation selectors and the ZWNJ/ZWJ joiners (see above).
+                if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200C or cp == 0x200D) continue;
                 if (!self.opts.grid.hasCodepoint(idx, cp, null)) continue :candidate;
             }
             return idx;
@@ -380,7 +522,75 @@ pub const RunIterator = struct {
 
         return null;
     }
+
+    const FontInfo = font.bidi.FontInfo;
+
+    /// Resolve which font to use for a cell, falling back to the replacement
+    /// character or space if the cell's glyph is unavailable.
+    fn resolveFontInfo(
+        self: *RunIterator,
+        alloc: Allocator,
+        cell: *const terminal.Cell,
+        graphemes: []const u21,
+        style: font.Style,
+        presentation: ?font.Presentation,
+    ) !FontInfo {
+        if (try self.indexForCell(alloc, cell, graphemes, style, presentation)) |idx|
+            return .{ .idx = idx };
+
+        // Prefer the official replacement character.
+        if (try self.opts.grid.getIndex(alloc, 0xFFFD, style, presentation)) |idx|
+            return .{ .idx = idx, .fallback = 0xFFFD };
+
+        // Fallback to space.
+        if (try self.opts.grid.getIndex(alloc, ' ', style, presentation)) |idx|
+            return .{ .idx = idx, .fallback = ' ' };
+
+        // We can't render at all. This is a bug, we should always
+        // have a font that can render a space.
+        unreachable;
+    }
 };
+
+fn fontStyleForStyle(style: terminal.Style) font.Style {
+    if (style.flags.bold and style.flags.italic) return .bold_italic;
+    if (style.flags.bold) return .bold;
+    if (style.flags.italic) return .italic;
+    return .regular;
+}
+
+fn presentationForCell(cell: *const terminal.page.Cell, grapheme: []const u21) ?font.Presentation {
+    if (!cell.hasGrapheme() or grapheme.len == 0) return null;
+
+    // Presentation modifiers apply only when directly adjacent to the base.
+    return switch (grapheme[0]) {
+        0xFE0E => .text,
+        0xFE0F => .emoji,
+        else => null,
+    };
+}
+
+/// Advance from `start` to the run covering `visual_index`, or null when no
+/// run covers it. Callers query monotonically non-decreasing indices, so
+/// passing the previous answer as `start` makes the total walk O(runs) per
+/// row instead of O(runs) per query.
+fn advanceRunIndex(
+    visual_runs: []const VisualRun,
+    start: usize,
+    visual_index: usize,
+) ?usize {
+    var idx = start;
+    while (idx < visual_runs.len) : (idx += 1) {
+        const end: usize = @intCast(visual_runs[idx].visualEnd());
+        if (visual_index < end) {
+            const run_start: usize = @intCast(visual_runs[idx].visual_start);
+            // Monotone queries can never land before the current run.
+            assert(visual_index >= run_start);
+            return idx;
+        }
+    }
+    return null;
+}
 
 /// Returns a style that when compared must be identical for a run to
 /// continue.
@@ -393,4 +603,39 @@ fn comparableStyle(style: terminal.Style) terminal.Style {
     s.bg_color = .none;
 
     return s;
+}
+
+const testing = std.testing;
+
+test "codepointIsRtl classifies strong, weak, and neutral codepoints" {
+    // Strong LTR and European numbers are treated as non-RTL so they don't
+    // force a run split away from a preceding LTR run.
+    try testing.expectEqual(@as(?bool, false), codepointIsRtl('a'));
+    try testing.expectEqual(@as(?bool, false), codepointIsRtl('5')); // European number
+    // Hebrew (R) and Arabic (AL) are strong RTL.
+    try testing.expectEqual(@as(?bool, true), codepointIsRtl(0x05D0)); // Hebrew alef
+    try testing.expectEqual(@as(?bool, true), codepointIsRtl(0x0627)); // Arabic alef
+    // Neutrals (space/punctuation) are direction-agnostic.
+    try testing.expectEqual(@as(?bool, null), codepointIsRtl(' '));
+    try testing.expectEqual(@as(?bool, null), codepointIsRtl('.'));
+}
+
+test "advanceRunIndex walks runs monotonically in O(1) amortized" {
+    const runs = [_]VisualRun{
+        .{ .visual_start = 0, .logical_start = 0, .len = 2, .is_rtl = false },
+        .{ .visual_start = 2, .logical_start = 2, .len = 3, .is_rtl = true },
+    };
+    // Forward walk: each query starts from the previous answer.
+    var idx: usize = 0;
+    idx = advanceRunIndex(runs[0..], idx, 0).?;
+    try testing.expectEqual(@as(usize, 0), idx);
+    idx = advanceRunIndex(runs[0..], idx, 1).?;
+    try testing.expectEqual(@as(usize, 0), idx);
+    idx = advanceRunIndex(runs[0..], idx, 2).?;
+    try testing.expectEqual(@as(usize, 1), idx);
+    idx = advanceRunIndex(runs[0..], idx, 4).?;
+    try testing.expectEqual(@as(usize, 1), idx);
+    // Past the end: null.
+    try testing.expect(advanceRunIndex(runs[0..], idx, 5) == null);
+    try testing.expect(advanceRunIndex(&.{}, 0, 0) == null);
 }

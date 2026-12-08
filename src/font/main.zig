@@ -7,6 +7,7 @@ const library = @import("library.zig");
 pub const Atlas = @import("Atlas.zig");
 pub const Backend = @import("backend.zig").Backend;
 pub const discovery = @import("discovery.zig");
+pub const bidi = @import("bidi.zig");
 pub const embedded = @import("embedded.zig");
 pub const face = @import("face.zig");
 pub const CodepointMap = @import("CodepointMap.zig");

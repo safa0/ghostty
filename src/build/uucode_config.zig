@@ -34,6 +34,12 @@ pub const tables = [_]config.Table{
         .fields = &.{
             "is_emoji_presentation",
             "case_folding_full",
+            // Consumed only by itijah (bidi shaping); unreferenced from
+            // libghostty-vt so its data is never emitted there.
+            "bidi_class",
+            "bidi_paired_bracket",
+            "joining_type",
+            "is_bidi_mirrored",
         },
     },
     .{
