@@ -34,10 +34,26 @@ pub const Shaper = struct {
     /// The features to use for shaping.
     hb_feats: []harfbuzz.Feature,
 
+    /// The features to use for RTL runs: the same as `hb_feats` but with the
+    /// cell-collapsing ligature-substitution features forced off (rlig/liga/
+    /// clig/dlig). Arabic ligatures such as lam-alef (ل+ا) otherwise fuse two
+    /// grid cells into a single glyph, leaving a blank cell in the fixed-width
+    /// terminal grid. Cursive-joining and mark features are left on.
+    hb_feats_rtl: []harfbuzz.Feature,
+
     /// The codepoints added to the buffer before shaping. We need to keep
     /// these separately because after shaping, HarfBuzz replaces codepoints
     /// with glyph indices in the buffer.
     codepoints: std.ArrayList(Codepoint) = .empty,
+    /// Per-cluster x anchors captured when a cluster first establishes its
+    /// cell offset. This lets out-of-order combining marks re-anchor to the
+    /// correct base cluster.
+    cluster_anchor_x: std.ArrayList(i32) = .empty,
+
+    /// Scratch reused for terminal bidi layout resolution (codepoint buffer
+    /// plus itijah's reusable layout buffers), shared with the cursor/mouse
+    /// mapping in `font.bidi`.
+    bidi_scratch: font.bidi.Scratch = .{},
 
     const Codepoint = struct {
         cluster: u32,
@@ -61,43 +77,66 @@ pub const Shaper = struct {
     /// This should be at least the number of columns in the terminal.
     pub fn init(alloc: Allocator, opts: font.shape.Options) !Shaper {
         // Parse all the features we want to use.
-        const hb_feats = hb_feats: {
-            var feature_list: FeatureList = .{};
-            defer feature_list.deinit(alloc);
-            try feature_list.features.appendSlice(alloc, &default_features);
-            for (opts.features) |feature_str| {
-                try feature_list.appendFromString(alloc, feature_str);
-            }
+        var feature_list: FeatureList = .{};
+        defer feature_list.deinit(alloc);
+        try feature_list.features.appendSlice(alloc, &default_features);
+        for (opts.features) |feature_str| {
+            try feature_list.appendFromString(alloc, feature_str);
+        }
 
-            var list = try alloc.alloc(harfbuzz.Feature, feature_list.features.items.len);
-            errdefer alloc.free(list);
-
-            for (feature_list.features.items, 0..) |feature, i| {
-                list[i] = .{
-                    .tag = std.mem.nativeToBig(u32, @bitCast(feature.tag)),
-                    .value = feature.value,
-                    .start = harfbuzz.c.HB_FEATURE_GLOBAL_START,
-                    .end = harfbuzz.c.HB_FEATURE_GLOBAL_END,
-                };
-            }
-
-            break :hb_feats list;
-        };
+        const hb_feats = try toHarfbuzzFeatures(alloc, feature_list.features.items);
         errdefer alloc.free(hb_feats);
+
+        // Build the RTL variant by appending the ligature-substitution
+        // disables. They are appended last so that, under HarfBuzz's global
+        // feature-range precedence, they override any earlier value for the
+        // same tag (including the default `liga=1` and any user override). We
+        // deliberately leave joining/mark features (init/medi/fina/isol/ccmp/
+        // mark/mkmk/curs) alone so Arabic text still connects cursively.
+        for ([_]Feature{
+            .{ .tag = "rlig".*, .value = 0 },
+            .{ .tag = "liga".*, .value = 0 },
+            .{ .tag = "clig".*, .value = 0 },
+            .{ .tag = "dlig".*, .value = 0 },
+        }) |f| try feature_list.features.append(alloc, f);
+
+        const hb_feats_rtl = try toHarfbuzzFeatures(alloc, feature_list.features.items);
+        errdefer alloc.free(hb_feats_rtl);
 
         return Shaper{
             .alloc = alloc,
             .hb_buf = try harfbuzz.Buffer.create(),
             .cell_buf = .empty,
             .hb_feats = hb_feats,
+            .hb_feats_rtl = hb_feats_rtl,
         };
+    }
+
+    fn toHarfbuzzFeatures(
+        alloc: Allocator,
+        features: []const Feature,
+    ) ![]harfbuzz.Feature {
+        const list = try alloc.alloc(harfbuzz.Feature, features.len);
+        errdefer alloc.free(list);
+        for (features, 0..) |feature, i| {
+            list[i] = .{
+                .tag = std.mem.nativeToBig(u32, @bitCast(feature.tag)),
+                .value = feature.value,
+                .start = harfbuzz.c.HB_FEATURE_GLOBAL_START,
+                .end = harfbuzz.c.HB_FEATURE_GLOBAL_END,
+            };
+        }
+        return list;
     }
 
     pub fn deinit(self: *Shaper) void {
         self.hb_buf.destroy();
         self.cell_buf.deinit(self.alloc);
         self.alloc.free(self.hb_feats);
+        self.alloc.free(self.hb_feats_rtl);
         self.codepoints.deinit(self.alloc);
+        self.cluster_anchor_x.deinit(self.alloc);
+        self.bidi_scratch.deinit(self.alloc);
     }
 
     pub fn endFrame(self: *const Shaper) void {
@@ -126,6 +165,20 @@ pub const Shaper = struct {
     ///
     /// If there is not enough space in the cell buffer, an error is returned.
     pub fn shape(self: *Shaper, run: font.shape.TextRun) ![]const font.shape.Cell {
+        // RunIterator feeds codepoints to HarfBuzz in logical order for both
+        // LTR and RTL runs. The buffer direction tells HarfBuzz which script
+        // direction to use for Arabic/Hebrew joining, mark placement, and
+        // glyph ordering.
+        //
+        // The run's direction is decided by the bidi resolver, never guessed:
+        // finalize() calls guessSegmentProperties() (for script/language), which
+        // may infer RTL from content even when the visual run is LTR (e.g.
+        // Arabic forced LTR by an override). finalize() runs inside
+        // RunIterator.next(), before the renderer calls shape(), so setting
+        // the direction here overwrites that guess. Overwrite direction from
+        // run.rtl for both cases.
+        self.hb_buf.setDirection(if (run.rtl) .rtl else .ltr);
+
         // We only do shaping if the font is not a special-case. For special-case
         // fonts, the codepoint == glyph_index so we don't need to run any shaping.
         if (run.font_index.special() == null) {
@@ -143,7 +196,10 @@ pub const Shaper = struct {
                 break :i default_features.len;
             };
 
-            harfbuzz.shape(face.hb_font, self.hb_buf, self.hb_feats[i..]);
+            // RTL runs use the feature list with cell-collapsing ligatures
+            // disabled so Arabic ligatures don't leave blank grid cells.
+            const feats = if (run.rtl) self.hb_feats_rtl else self.hb_feats;
+            harfbuzz.shape(face.hb_font, self.hb_buf, feats[i..]);
         }
 
         // If our buffer is empty, we short-circuit the rest of the work
@@ -163,15 +219,32 @@ pub const Shaper = struct {
         // This keeps track of the cell starting x and cluster.
         var cell_offset: CellOffset = .{};
 
+        // Only RTL runs use cluster anchors: combining marks can be emitted
+        // around their base glyph in visual order, so we remember each
+        // cluster's x anchor. LTR runs never touch this state.
+        const anchor_sentinel = std.math.minInt(i32);
+        if (run.rtl) {
+            self.cluster_anchor_x.clearRetainingCapacity();
+            try self.cluster_anchor_x.appendNTimes(self.alloc, anchor_sentinel, run.cells);
+        }
+
         // Convert all our info/pos to cells and set it.
         self.cell_buf.clearRetainingCapacity();
         for (info, pos) |info_v, pos_v| {
             // info_v.cluster is the index into our codepoints array. We use it
             // to get the original cluster.
             const index = info_v.cluster;
-            // Our cluster is also our cell X position. If the cluster changes
-            // then we need to reset our current cell offsets.
+            // The cluster is the terminal cell this glyph belongs to. In
+            // RTL runs those cluster values can appear in decreasing
+            // visual order, and combining marks may arrive before the
+            // base glyph that establishes the final cell anchor.
             const cluster = self.codepoints.items[index].cluster;
+            // The mark lookup is only consulted on RTL runs; LTR runs take
+            // exactly the upstream code path below.
+            const source_codepoint = self.codepoints.items[index].codepoint;
+            const is_combining_mark = run.rtl and source_codepoint != 0 and
+                unicode.table.get(@intCast(source_codepoint)).width_zero_in_grapheme;
+
             if (cell_offset.cluster != cluster) {
                 const is_after_glyph_from_current_or_next_clusters =
                     cluster <= run_offset.cluster;
@@ -214,12 +287,47 @@ pub const Shaper = struct {
                 // but using the logging below seems to show it works
                 // well.)
                 if (is_first_codepoint_in_cluster and
-                    !is_after_glyph_from_current_or_next_clusters)
+                    (run.rtl and !is_combining_mark or
+                        !is_after_glyph_from_current_or_next_clusters))
                 {
                     cell_offset = .{
                         .cluster = cluster,
                         .x = run_offset.x,
                     };
+
+                    if (run.rtl) {
+                        const cluster_i: usize = @intCast(cluster);
+                        if (cluster_i < self.cluster_anchor_x.items.len) {
+                            self.cluster_anchor_x.items[cluster_i] = run_offset.x;
+                        }
+                    }
+                } else if (run.rtl and is_combining_mark) {
+                    const cluster_i: usize = @intCast(cluster);
+                    if (cluster_i < self.cluster_anchor_x.items.len) {
+                        const anchor_x = self.cluster_anchor_x.items[cluster_i];
+                        if (anchor_x != anchor_sentinel) {
+                            // Re-anchor the mark onto the cell its base glyph
+                            // already claimed.
+                            cell_offset = .{
+                                .cluster = cluster,
+                                .x = anchor_x,
+                            };
+                        } else {
+                            // A combining mark can be emitted before its base
+                            // glyph in visual stream order. With no prior anchor
+                            // for this cluster yet, establish one here. This
+                            // fires for any RTL-script mark (Arabic tashkeel,
+                            // Hebrew niqqud, Thaana/Syriac/N'Ko vowel signs);
+                            // LTR-script marks never reach this branch because
+                            // their cluster resolves to an LTR (is_rtl == false)
+                            // visual run.
+                            cell_offset = .{
+                                .cluster = cluster,
+                                .x = run_offset.x,
+                            };
+                            self.cluster_anchor_x.items[cluster_i] = run_offset.x;
+                        }
+                    }
                 }
             }
 
@@ -253,6 +361,20 @@ pub const Shaper = struct {
         }
         //log.warn("----------------", .{});
 
+        // RTL glyphs are produced in visual order, but Ghostty's renderer
+        // expects the returned cells sorted by increasing terminal x.
+        //
+        // std.mem.sort is a stable block sort (verified: std.mem.sort ->
+        // std.sort.block in Zig 0.15), so glyphs sharing a cell x keep their
+        // shaping order — base before marks — which draw layering relies on.
+        if (run.rtl) {
+            std.mem.sort(font.shape.Cell, self.cell_buf.items, {}, struct {
+                fn lt(_: void, a: font.shape.Cell, b: font.shape.Cell) bool {
+                    return a.x < b.x;
+                }
+            }.lt);
+        }
+
         return self.cell_buf.items;
     }
 
@@ -272,9 +394,8 @@ pub const Shaper = struct {
 
             self.shaper.codepoints.clearRetainingCapacity();
 
-            // We don't support RTL text because RTL in terminals is messy.
-            // Its something we want to improve. For now, we force LTR because
-            // our renderers assume a strictly increasing X value.
+            // Default to LTR. shape() sets the final direction explicitly
+            // from the resolved run for both LTR and RTL.
             self.shaper.hb_buf.setDirection(.ltr);
         }
 
@@ -293,6 +414,10 @@ pub const Shaper = struct {
 
         pub fn finalize(self: RunIteratorHook) void {
             self.shaper.hb_buf.guessSegmentProperties();
+        }
+
+        pub fn bidiScratch(self: RunIteratorHook) *font.bidi.Scratch {
+            return &self.shaper.bidi_scratch;
         }
     };
 
@@ -719,11 +844,112 @@ test "shape monaspace ligs" {
     }
 }
 
-// Ghostty doesn't currently support RTL and our renderers assume
-// that cells are in strict LTR order. This means that we need to
-// force RTL text to be LTR for rendering. This test ensures that
-// we are correctly forcing RTL text to be LTR.
-test "shape arabic forced LTR" {
+test "shape persian zwnj word shapes without dropping cells" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    // "می‌کند": meem, farsi-yeh, ZWNJ (U+200C), keheh, noon, dal.
+    // The ZWNJ is a zero-width default-ignorable: it must attach to the
+    // preceding cell as a grapheme (not take its own cell), and it must not
+    // be required to have font coverage (fonts rarely carry a ZWNJ glyph),
+    // otherwise the whole grapheme drops to the replacement character.
+    var buf: [32]u8 = undefined;
+    var n: usize = 0;
+    for ([_]u21{ 0x0645, 0x06CC, 0x200C, 0x06A9, 0x0646, 0x062F }) |cp| {
+        n += try std.unicode.utf8Encode(cp, buf[n..]);
+    }
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+    t.modes.set(.grapheme_cluster, true);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice(buf[0..n]);
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    const cslice = state.row_data.get(0).cells.slice();
+    const raw = cslice.items(.raw);
+    const graphemes = cslice.items(.grapheme);
+
+    // Five visible letters occupy five narrow cells; the ZWNJ does not get a
+    // cell of its own but rides along on the yeh (cell 1) as a grapheme.
+    try testing.expectEqual(@as(u21, 0x0645), raw[0].codepoint());
+    try testing.expect(!raw[0].hasGrapheme());
+    try testing.expectEqual(@as(u21, 0x06CC), raw[1].codepoint());
+    try testing.expect(raw[1].hasGrapheme());
+    try testing.expectEqual(@as(u21, 0x200C), graphemes[1][0]);
+    try testing.expectEqual(@as(u21, 0x06A9), raw[2].codepoint());
+    try testing.expectEqual(@as(u21, 0x0646), raw[3].codepoint());
+    try testing.expectEqual(@as(u21, 0x062F), raw[4].codepoint());
+    try testing.expect(raw[5].isEmpty());
+
+    // Shaping the row yields one RTL run covering the five letters.
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{ .grid = testdata.grid, .cells = cslice });
+    var count: usize = 0;
+    while (try it.next(alloc)) |run| {
+        count += 1;
+        try testing.expect(run.rtl);
+        // Five visible letters shape into at least five glyphs; HarfBuzz may
+        // additionally emit a hidden (zero-advance) glyph for the ZWNJ. The
+        // important property is that nothing dropped to the replacement glyph,
+        // which is verified visually in the app -- see the fix in run.zig
+        // indexForCell that stops requiring font coverage for the ZWNJ.
+        const cells = try shaper.shape(run);
+        try testing.expect(cells.len >= 5);
+    }
+    try testing.expectEqual(@as(usize, 1), count);
+}
+
+test "shape arabic lam-alef fills every cell (no ligature gap)" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("سلام"); // seen, lam, alef, meem -> 4 narrow cells
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+    var count: usize = 0;
+    while (try it.next(alloc)) |run| {
+        count += 1;
+        try testing.expect(run.rtl);
+        const cells = try shaper.shape(run);
+        // All four cells must be covered: the lam-alef ligature (ل+ا) must not
+        // collapse two grid cells into one glyph and leave a blank column.
+        try testing.expectEqual(@as(usize, 4), cells.len);
+        var seen: [4]bool = @splat(false);
+        for (cells) |cell| {
+            try testing.expect(cell.x < 4);
+            seen[cell.x] = true;
+        }
+        for (seen) |v| try testing.expect(v);
+    }
+    try testing.expectEqual(@as(usize, 1), count);
+}
+
+test "shape arabic RTL" {
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;
@@ -750,9 +976,14 @@ test "shape arabic forced LTR" {
     var count: usize = 0;
     while (try it.next(alloc)) |run| {
         count += 1;
+        // Must be a real RTL run, not a mapping that degraded to LTR identity.
+        try testing.expect(run.rtl);
         try testing.expectEqual(@as(usize, 25), run.cells);
 
         const cells = try shaper.shape(run);
+        // Every one of the 25 logical cells must land on a distinct visual
+        // column: after the RTL visual->x sort the columns are 0..24 strictly
+        // increasing, with no gaps and no ligature-collapsed blank cells.
         try testing.expectEqual(@as(usize, 25), cells.len);
 
         var x: u16 = cells[0].x;
@@ -762,6 +993,697 @@ test "shape arabic forced LTR" {
         }
     }
     try testing.expectEqual(@as(usize, 1), count);
+}
+
+test "shape wide neutral inside arabic keeps pair cells adjacent" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    // seen, fullwidth ！ (U+FF01, wide, bidi-neutral), meem. The neutral
+    // resolves RTL between the two Arabic letters, so the whole row reverses
+    // into one RTL run and the wide pair is reordered with it.
+    s.nextSlice("س！م");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    const cslice = state.row_data.get(0).cells.slice();
+    const raw = cslice.items(.raw);
+    // Sanity: [seen][wide head][spacer tail][meem].
+    try testing.expect(raw[1].wide == .wide);
+    try testing.expect(raw[2].wide == .spacer_tail);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{ .grid = testdata.grid, .cells = cslice });
+    var claimed: [4]bool = @splat(false);
+    while (try it.next(alloc)) |run| {
+        const cells = try shaper.shape(run);
+        for (cells) |cell| {
+            const x = run.offset + cell.x;
+            // No glyph may land past the row width, and every cell is
+            // claimed by at most one glyph.
+            try testing.expect(x < 4);
+            try testing.expect(!claimed[x]);
+            claimed[x] = true;
+        }
+    }
+    // Visual row is [meem][head][tail][seen]: the wide head draws at x=1
+    // immediately left of its reserved tail cell x=2 (no glyph). Without the
+    // atomic-pair fix the head lands on x=2 and its ink overlaps seen at x=3.
+    try testing.expect(claimed[0]);
+    try testing.expect(claimed[1]);
+    try testing.expect(!claimed[2]);
+    try testing.expect(claimed[3]);
+}
+
+test "shape wide char between arabic words keeps pair cells adjacent" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    // seen, lam (Arabic), wide CJK 中 (a strong-LTR island), meem (Arabic):
+    // [arabic][arabic][wide head][spacer tail][arabic] in logical cells.
+    s.nextSlice("سل中م");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    const cslice = state.row_data.get(0).cells.slice();
+    const raw = cslice.items(.raw);
+    // Sanity: the CJK char occupies cells 2 (head) and 3 (tail).
+    try testing.expect(raw[2].wide == .wide);
+    try testing.expect(raw[3].wide == .spacer_tail);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{ .grid = testdata.grid, .cells = cslice });
+    var claimed: [5]bool = @splat(false);
+    while (try it.next(alloc)) |run| {
+        const cells = try shaper.shape(run);
+        for (cells) |cell| {
+            const x = run.offset + cell.x;
+            // No glyph may land past the row width, and every cell is
+            // claimed by at most one glyph.
+            try testing.expect(x < 5);
+            try testing.expect(!claimed[x]);
+            claimed[x] = true;
+        }
+    }
+
+    // The wide head draws immediately left of its reserved tail cell, and
+    // the tail is the only cell of the row without a glyph.
+    const layout = it.rowLayout().?;
+    const head_x = layout.l_to_v[2];
+    const tail_x = layout.l_to_v[3];
+    try testing.expectEqual(head_x + 1, tail_x);
+    for (claimed, 0..) |c, x| {
+        try testing.expectEqual(x != tail_x, c);
+    }
+}
+
+test "shape ltr row takes identity fast path" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaper(alloc);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    // Pure ASCII: every codepoint is below U+0590, so resolveRowLayout takes
+    // the identity fast path (no UAX #9 pass) and visual order == logical order.
+    s.nextSlice("helloworld");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+    var count: usize = 0;
+    while (try it.next(alloc)) |run| {
+        count += 1;
+        // Fast path yields an LTR (non-RTL) identity run.
+        try testing.expect(!run.rtl);
+
+        const cells = try shaper.shape(run);
+        try testing.expect(cells.len > 1);
+
+        // Identity mapping: x starts at 0 and never decreases.
+        try testing.expectEqual(@as(u16, 0), cells[0].x);
+        var x: u16 = cells[0].x;
+        for (cells[1..]) |cell| {
+            try testing.expect(cell.x >= x);
+            x = cell.x;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), count);
+    // The identity fast path exposes no layout.
+    try testing.expect(it.rowLayout() == null);
+}
+
+test "shape hebrew RTL" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .julia_mono);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("שלום עולם");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    var count: usize = 0;
+    while (try it.next(alloc)) |run| {
+        count += 1;
+        try testing.expect(run.rtl);
+        try testing.expectEqual(@as(u16, 9), run.cells);
+
+        const cells = try shaper.shape(run);
+        try testing.expect(cells.len > 1);
+
+        var x: u16 = cells[0].x;
+        try testing.expect(x < run.cells);
+        for (cells[1..]) |cell| {
+            try testing.expect(cell.x < run.cells);
+            try testing.expect(cell.x >= x);
+            x = cell.x;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), count);
+}
+
+test "shape arabic with tashkeel on middle letters" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("وفُكَّ");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    const run = (try it.next(alloc)).?;
+    try testing.expect(run.rtl);
+    try testing.expectEqual(@as(u16, 3), run.cells);
+
+    const cells = try shaper.shape(run);
+    try testing.expect(cells.len > 0);
+
+    var seen = [_]bool{ false, false, false };
+    for (cells) |cell| {
+        try testing.expect(cell.x < run.cells);
+        seen[cell.x] = true;
+    }
+    try testing.expect(seen[0]);
+    try testing.expect(seen[1]);
+    try testing.expect(seen[2]);
+
+    try testing.expectEqual(@as(?font.shape.TextRun, null), try it.next(alloc));
+}
+
+test "shape arabic tanween stays on hamza before space" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("شيءٍ جميل");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    const run = (try it.next(alloc)).?;
+    try testing.expect(run.rtl);
+    try testing.expectEqual(@as(u16, 8), run.cells);
+
+    var hamza_cluster: ?u32 = null;
+    var tanween_cluster: ?u32 = null;
+    for (shaper.codepoints.items) |entry| {
+        if (entry.codepoint == 0x0621 and hamza_cluster == null) hamza_cluster = entry.cluster;
+        if (entry.codepoint == 0x064D and tanween_cluster == null) tanween_cluster = entry.cluster;
+    }
+    try testing.expect(hamza_cluster != null);
+    try testing.expect(tanween_cluster != null);
+    try testing.expectEqual(hamza_cluster.?, tanween_cluster.?);
+
+    const cells = try shaper.shape(run);
+    try testing.expect(cells.len > 0);
+
+    var hamza_cell_glyphs: usize = 0;
+    for (cells) |cell| {
+        if (cell.x == hamza_cluster.?) hamza_cell_glyphs += 1;
+    }
+    try testing.expect(hamza_cell_glyphs >= 2);
+
+    try testing.expectEqual(@as(?font.shape.TextRun, null), try it.next(alloc));
+}
+
+test "shape arabic end tashkeel no overlap" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("بحقِّ");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    const run = (try it.next(alloc)).?;
+    try testing.expect(run.rtl);
+    try testing.expectEqual(@as(u16, 3), run.cells);
+
+    var qaf_cluster: ?u32 = null;
+    var kasra_cluster: ?u32 = null;
+    var shadda_cluster: ?u32 = null;
+    var ha_cluster: ?u32 = null;
+    for (shaper.codepoints.items) |entry| {
+        if (entry.codepoint == 0) continue;
+        if (entry.codepoint == 0x0642 and qaf_cluster == null) qaf_cluster = entry.cluster;
+        if (entry.codepoint == 0x0650 and kasra_cluster == null) kasra_cluster = entry.cluster;
+        if (entry.codepoint == 0x0651 and shadda_cluster == null) shadda_cluster = entry.cluster;
+        if (entry.codepoint == 0x062D and ha_cluster == null) ha_cluster = entry.cluster;
+    }
+    try testing.expect(qaf_cluster != null);
+    try testing.expect(kasra_cluster != null);
+    try testing.expect(shadda_cluster != null);
+    try testing.expect(ha_cluster != null);
+    try testing.expectEqual(qaf_cluster.?, kasra_cluster.?);
+    try testing.expectEqual(qaf_cluster.?, shadda_cluster.?);
+    try testing.expect(qaf_cluster.? != ha_cluster.?);
+
+    const cells = try shaper.shape(run);
+    try testing.expect(cells.len > 0);
+
+    var prev_x: u16 = cells[0].x;
+    for (cells[1..]) |cell| {
+        try testing.expect(cell.x >= prev_x);
+        prev_x = cell.x;
+    }
+
+    var seen = [_]bool{ false, false, false };
+    var qaf_cell_glyphs: usize = 0;
+    for (cells) |cell| {
+        try testing.expect(cell.x < run.cells);
+        seen[cell.x] = true;
+        if (cell.x == qaf_cluster.?) qaf_cell_glyphs += 1;
+    }
+    try testing.expect(seen[0]);
+    try testing.expect(seen[1]);
+    try testing.expect(seen[2]);
+    try testing.expect(qaf_cell_glyphs >= 2);
+
+    try testing.expectEqual(@as(?font.shape.TextRun, null), try it.next(alloc));
+}
+
+test "shape arabic end tanween no overlap" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("عينٍ");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    const run = (try it.next(alloc)).?;
+    try testing.expect(run.rtl);
+    try testing.expectEqual(@as(u16, 3), run.cells);
+
+    var nun_cluster: ?u32 = null;
+    var tanween_cluster: ?u32 = null;
+    var ya_cluster: ?u32 = null;
+    for (shaper.codepoints.items) |entry| {
+        if (entry.codepoint == 0) continue;
+        if (entry.codepoint == 0x0646 and nun_cluster == null) nun_cluster = entry.cluster;
+        if (entry.codepoint == 0x064D and tanween_cluster == null) tanween_cluster = entry.cluster;
+        if (entry.codepoint == 0x064A and ya_cluster == null) ya_cluster = entry.cluster;
+    }
+    try testing.expect(nun_cluster != null);
+    try testing.expect(tanween_cluster != null);
+    try testing.expect(ya_cluster != null);
+    try testing.expectEqual(nun_cluster.?, tanween_cluster.?);
+    try testing.expect(nun_cluster.? != ya_cluster.?);
+
+    const cells = try shaper.shape(run);
+    try testing.expect(cells.len > 0);
+
+    var prev_x: u16 = cells[0].x;
+    for (cells[1..]) |cell| {
+        try testing.expect(cell.x >= prev_x);
+        prev_x = cell.x;
+    }
+
+    var seen = [_]bool{ false, false, false };
+    var nun_cell_glyphs: usize = 0;
+    for (cells) |cell| {
+        try testing.expect(cell.x < run.cells);
+        seen[cell.x] = true;
+        if (cell.x == nun_cluster.?) nun_cell_glyphs += 1;
+    }
+    try testing.expect(seen[0]);
+    try testing.expect(seen[1]);
+    try testing.expect(seen[2]);
+    try testing.expect(nun_cell_glyphs >= 2);
+
+    try testing.expectEqual(@as(?font.shape.TextRun, null), try it.next(alloc));
+}
+
+test "shape arabic multiword end tashkeel stays anchored" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("الحيِّ الذي");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    const run = (try it.next(alloc)).?;
+    try testing.expect(run.rtl);
+
+    var kasra_cluster: ?u32 = null;
+    var shadda_cluster: ?u32 = null;
+    for (shaper.codepoints.items) |entry| {
+        if (entry.codepoint == 0) continue;
+        if (entry.codepoint == 0x0650 and kasra_cluster == null) kasra_cluster = entry.cluster;
+        if (entry.codepoint == 0x0651 and shadda_cluster == null) shadda_cluster = entry.cluster;
+    }
+    try testing.expect(kasra_cluster != null);
+    try testing.expect(shadda_cluster != null);
+    try testing.expectEqual(kasra_cluster.?, shadda_cluster.?);
+    const ya_cluster = kasra_cluster.?;
+
+    var ha_cluster: ?u32 = null;
+    for (shaper.codepoints.items) |entry| {
+        if (entry.codepoint == 0) continue;
+        if (entry.codepoint == 0x062D and ha_cluster == null) ha_cluster = entry.cluster;
+    }
+    try testing.expect(ha_cluster != null);
+    try testing.expect(ha_cluster.? != ya_cluster);
+
+    const cells = try shaper.shape(run);
+    try testing.expect(cells.len > 0);
+
+    var prev_x: u16 = cells[0].x;
+    var saw_ha = false;
+    var saw_ya = false;
+    var ya_base_near_zero = false;
+    for (cells) |cell| {
+        try testing.expect(cell.x < run.cells);
+        try testing.expect(cell.x >= prev_x);
+        prev_x = cell.x;
+
+        const xoff: i32 = cell.x_offset;
+        try testing.expect(@abs(xoff) < 200);
+
+        if (cell.x == ha_cluster.?) saw_ha = true;
+        if (cell.x == ya_cluster) {
+            saw_ya = true;
+            if (@abs(xoff) <= 5 and @abs(@as(i32, cell.y_offset)) <= 5) {
+                ya_base_near_zero = true;
+            }
+        }
+    }
+    try testing.expect(saw_ha);
+    try testing.expect(saw_ya);
+    try testing.expect(ya_base_near_zero);
+
+    try testing.expectEqual(@as(?font.shape.TextRun, null), try it.next(alloc));
+}
+
+test "shape arabic standalone tashkeel cell anchors to its own cell" {
+    // A cell whose PRIMARY codepoint is a combining mark (no base in the
+    // same cell) inside an RTL run: the first-in-cluster mark must establish
+    // its own cell anchor instead of gluing onto the previously-emitted
+    // cluster's cell. The byte stream never produces such a cell (zero-width
+    // codepoints attach to the previous cell), so overwrite a cell directly,
+    // mirroring the "empty cells with background set" test above.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("ب بب");
+
+    // Overwrite the cell after the space with a standalone fatha (U+064E)
+    // as the cell's primary codepoint: [beh][space][fatha][beh].
+    {
+        const list_cell = t.screens.active.pages.getCell(.{ .active = .{ .x = 2 } }).?;
+        list_cell.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = 0x064E },
+        };
+    }
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    const run = (try it.next(alloc)).?;
+    try testing.expect(run.rtl);
+    try testing.expectEqual(@as(u16, 4), run.cells);
+
+    // The fatha keeps its own cluster (= visual cell), distinct from both
+    // neighbors: on this pure-RTL row logical column 2 draws at visual 1.
+    var fatha_cluster: ?u32 = null;
+    var space_cluster: ?u32 = null;
+    for (shaper.codepoints.items) |entry| {
+        if (entry.codepoint == 0x064E and fatha_cluster == null) fatha_cluster = entry.cluster;
+        if (entry.codepoint == ' ' and space_cluster == null) space_cluster = entry.cluster;
+    }
+    try testing.expectEqual(@as(?u32, 1), fatha_cluster);
+    try testing.expectEqual(@as(?u32, 2), space_cluster);
+
+    const cells = try shaper.shape(run);
+
+    // Every glyph lands in-range and each of the four cells gets exactly one
+    // glyph (strictly increasing x after the RTL sort): the mark's glyph
+    // sits on its own cell. If the mark instead glued onto the
+    // previously-emitted cluster's cell, that cell would carry two glyphs
+    // and the mark's own cell none, breaking the strict sequence.
+    try testing.expectEqual(@as(usize, 4), cells.len);
+    for (cells, 0..) |cell, i| {
+        try testing.expect(cell.x < run.cells);
+        try testing.expectEqual(@as(u16, @intCast(i)), cell.x);
+    }
+
+    try testing.expectEqual(@as(?font.shape.TextRun, null), try it.next(alloc));
+}
+
+test "shape LTR then RTL splits at direction boundary" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("Hello مرحبا");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    var runs: [10]font.shape.TextRun = undefined;
+    var count: usize = 0;
+    while (try it.next(alloc)) |run| {
+        if (count < runs.len) runs[count] = run;
+        count += 1;
+    }
+
+    try testing.expectEqual(@as(usize, 2), count);
+    try testing.expect(!runs[0].rtl);
+    try testing.expectEqual(@as(u16, 0), runs[0].offset);
+    try testing.expect(runs[1].rtl);
+    try testing.expect(runs[1].offset > 0);
+}
+
+test "shape digits between RTL split into LTR run" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("عدد 123 نص");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    const run1 = (try it.next(alloc)).?;
+    try testing.expect(run1.rtl);
+
+    const run2 = (try it.next(alloc)).?;
+    try testing.expect(!run2.rtl);
+
+    const run3 = (try it.next(alloc)).?;
+    try testing.expect(run3.rtl);
+
+    try testing.expectEqual(try it.next(alloc), null);
+}
+
+test "shape LTR run breaks on font change for neutrals (upstream parity)" {
+    // Upstream main always splits a run when the resolved font changes,
+    // even for direction-neutral codepoints. The RTL neutral-merge must
+    // not leak into LTR rows: this pins the split-count behavior for a
+    // plain LTR row where a neutral resolves to a different font.
+    //
+    // "a✈*": 'a' resolves to the primary font (Inconsolata). '✈' (U+2708,
+    // bidi class ON = neutral) is only covered by the embedded Noto emoji
+    // fonts, so it forces a font change. '*' (also bidi-neutral) resolves
+    // back to the primary font while the emoji font ALSO covers it (keycap
+    // base), which is exactly the case the RTL neutral-merge would glue
+    // together. Upstream splits at every font change: three runs.
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = try testShaper(alloc);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("a✈*");
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+
+    var count: usize = 0;
+    while (try it.next(alloc)) |run| {
+        count += 1;
+        try testing.expect(!run.rtl);
+        try testing.expectEqual(@as(u16, 1), run.cells);
+        _ = try shaper.shape(run);
+    }
+    try testing.expectEqual(@as(usize, 3), count);
 }
 
 test "shape emoji width" {
@@ -2187,6 +3109,7 @@ const TestShaper = struct {
 
 const TestFont = enum {
     inconsolata,
+    julia_mono,
     monaspace_neon,
     arabic,
 };
@@ -2201,6 +3124,7 @@ fn testShaperWithFont(alloc: Allocator, font_req: TestFont) !TestShaper {
     const testEmojiText = font.embedded.emoji_text;
     const testFont = switch (font_req) {
         .inconsolata => font.embedded.inconsolata,
+        .julia_mono => font.embedded.julia_mono,
         .monaspace_neon => font.embedded.monaspace_neon,
         .arabic => font.embedded.arabic,
     };
