@@ -315,6 +315,7 @@ const DerivedConfig = struct {
     clipboard_write: configpkg.ClipboardAccess,
     clipboard_trim_trailing_spaces: bool,
     clipboard_paste_protection: bool,
+    bidi: bool,
     clipboard_paste_bracketed_safe: bool,
     clipboard_codepoint_map: configpkg.Config.RepeatableClipboardCodepointMap,
     copy_on_select: configpkg.CopyOnSelect,
@@ -396,6 +397,7 @@ const DerivedConfig = struct {
             .clipboard_write = config.@"clipboard-write",
             .clipboard_trim_trailing_spaces = config.@"clipboard-trim-trailing-spaces",
             .clipboard_paste_protection = config.@"clipboard-paste-protection",
+            .bidi = config.bidi,
             .clipboard_paste_bracketed_safe = config.@"clipboard-paste-bracketed-safe",
             .clipboard_codepoint_map = try config.@"clipboard-codepoint-map".clone(alloc),
             .copy_on_select = config.@"copy-on-select",
@@ -4954,6 +4956,7 @@ fn viewportVisualToLogical(
     self: *Surface,
     point: terminal.point.Coordinate,
 ) terminal.point.Coordinate {
+    if (!self.config.bidi) return point;
     const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
     const row_pin = screen.pages.pin(.{ .viewport = .{
         .x = 0,

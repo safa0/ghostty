@@ -598,6 +598,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             font_features: std.ArrayListUnmanaged([:0]const u8),
             font_styles: font.CodepointResolver.StyleStatus,
             font_shaping_break: configpkg.FontShapingBreak,
+            bidi: bool,
             cursor_color: ?configpkg.Config.TerminalColor,
             cursor_opacity: f64,
             cursor_text: ?configpkg.Config.TerminalColor,
@@ -670,6 +671,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .font_features = font_features.list,
                     .font_styles = font_styles,
                     .font_shaping_break = config.@"font-shaping-break",
+                    .bidi = config.bidi,
 
                     .cursor_color = config.@"cursor-color",
                     .cursor_text = config.@"cursor-text",
@@ -2810,6 +2812,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         cursor_vp.x -| 1
                     else
                         cursor_vp.x;
+                    if (!self.config.bidi) break :cursor_visual_x logical_x;
                     const cursor_row_cells = state.row_data.items(.cells)[cursor_vp.y].items(.raw);
                     break :cursor_visual_x font.bidi.visualForLogicalScratch(
                         &self.bidi_scratch,
@@ -3016,6 +3019,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 },
             };
             run_iter_opts.applyBreakConfig(self.config.font_shaping_break);
+            run_iter_opts.bidi = self.config.bidi;
             var run_iter = self.font_shaper.runIterator(run_iter_opts);
             var shaper_run: ?font.shape.TextRun = try run_iter.next(self.alloc);
             var shaper_cells: ?[]const font.shape.Cell = null;

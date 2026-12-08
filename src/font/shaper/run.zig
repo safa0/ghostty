@@ -387,7 +387,7 @@ pub const RunIterator = struct {
         // mouse mappings in font.bidi always agree with what the shaper
         // produces. Its buffers live in the shaper's reusable bidi scratch,
         // so a bidi row costs no per-row allocation in steady state.
-        if (self.max == 0) {
+        if (self.max == 0 or !self.opts.bidi) {
             self.layout_is_identity = true;
             return;
         }
@@ -497,7 +497,8 @@ pub const RunIterator = struct {
                 // a glyph for it, so requiring coverage would drop the whole
                 // grapheme to the replacement character. It is still passed
                 // to the shaper for correct joining behavior.
-                if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200C or cp == 0x200D) continue :candidate;
+                if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue :candidate;
+                if (cp == 0x200C and self.opts.bidi) continue :candidate;
 
                 // We explicitly do not require the additional grapheme components
                 // to support the base presentation, since it is common for emoji
@@ -514,7 +515,8 @@ pub const RunIterator = struct {
             if (!self.opts.grid.hasCodepoint(idx, primary_cp, presentation)) continue;
             for (graphemes) |cp| {
                 // Ignore variation selectors and the ZWNJ/ZWJ joiners (see above).
-                if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200C or cp == 0x200D) continue;
+                if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue;
+                if (cp == 0x200C and self.opts.bidi) continue;
                 if (!self.opts.grid.hasCodepoint(idx, cp, null)) continue :candidate;
             }
             return idx;
