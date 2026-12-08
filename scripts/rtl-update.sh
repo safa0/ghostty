@@ -4,7 +4,8 @@
 #   scripts/rtl-update.sh            latest stable tag vX.Y.Z
 #   scripts/rtl-update.sh --main     origin/main instead of a tag
 #   scripts/rtl-update.sh --fast     only the bidi/shaper tests (full suite
-#                                    takes ~7 min on an M-series Mac)
+#                                    plus app build takes ~25 min the
+#                                    first time on an M-series Mac)
 #
 # The RTL patches come from `rtl-upstream` when the target already contains
 # the commit that branch is based on (any release cut after it), otherwise from
@@ -21,7 +22,7 @@ for arg in "$@"; do
     --main) target_main=true ;;
     --fast) fast=true ;;
     -h | --help)
-      sed -n '2,13p' "$0"
+      sed -n '2,15p' "$0"
       exit 0
       ;;
     *)
@@ -111,6 +112,9 @@ else
   echo "==> Tests (full zig build test)"
   zig build test
 fi
+# zig prints "failed command:" for steps that only wrote warnings; reaching
+# this line means every test step passed (set -e stops on a real failure).
+echo "==> Tests passed"
 
 # Semver build metadata: base version, number of RTL commits, short sha.
 base_version=$(sed -n 's/^ *\.version = "\(.*\)",/\1/p' build.zig.zon | head -n 1)
