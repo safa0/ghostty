@@ -381,6 +381,19 @@ language: ?[:0]const u8 = null,
 /// Available since: 1.2.0
 @"font-shaping-break": FontShapingBreak = .{},
 
+/// Render right-to-left text (Persian, Arabic, Hebrew, ...) using the
+/// Unicode Bidirectional Algorithm (UAX #9). Rows that contain right-to-left
+/// characters are reordered for display (with an LTR paragraph base) and the
+/// cursor and mouse are mapped between visual and logical columns. Rows
+/// without right-to-left characters are unaffected.
+///
+/// Bidi is presentation-only: the terminal grid, mouse reporting to
+/// applications, and selection contents stay in logical (stored) order.
+///
+/// Set to `false` to render every row in logical order, exactly as
+/// upstream Ghostty does.
+bidi: bool = true,
+
 /// What color space to use when performing alpha blending.
 ///
 /// This affects the appearance of text and of any images with transparency.

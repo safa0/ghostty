@@ -408,7 +408,7 @@ pub const RunIterator = struct {
         // needsBidi over the untrimmed row is equivalent (trailing blanks
         // can't trigger bidi) and skips the trim scan on the fast path;
         // identity rows go to nextLtr, which trims for itself.
-        if (!font.bidi.needsBidi(cells)) {
+        if (!self.opts.bidi or !font.bidi.needsBidi(cells)) {
             self.layout_is_identity = true;
             return;
         }
@@ -784,7 +784,8 @@ pub const RunIterator = struct {
                     // "می‌کند") but rarely in a font's cmap, so requiring
                     // coverage would drop the grapheme to the replacement
                     // character. It still reaches the shaper for joining.
-                    if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200C or cp == 0x200D) continue :candidate;
+                    if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue :candidate;
+                    if (cp == 0x200C and self.opts.bidi) continue :candidate;
 
                     // We explicitly do not require the additional grapheme components
                     // to support the base presentation, since it is common for emoji
@@ -801,7 +802,8 @@ pub const RunIterator = struct {
                 if (!self.opts.grid.hasCodepoint(idx, primary_cp, search_presentation)) continue;
                 for (graphemes) |cp| {
                     // Ignore Emoji ZWJs (and ZWNJ, see above)
-                    if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200C or cp == 0x200D) continue;
+                    if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue;
+                    if (cp == 0x200C and self.opts.bidi) continue;
                     if (!self.opts.grid.hasCodepoint(idx, cp, null)) continue :candidate;
                 }
                 return idx;

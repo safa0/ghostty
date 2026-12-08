@@ -84,6 +84,10 @@ pub const RunOptions = struct {
     /// null.
     cursor_x: ?usize = null,
 
+    /// Whether to apply bidi reordering (the `bidi` config). When false, every
+    /// row takes the identity (logical order) path.
+    bidi: bool = true,
+
     /// Apply the font break configuration to the run.
     pub fn applyBreakConfig(
         self: *RunOptions,
