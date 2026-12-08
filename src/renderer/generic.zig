@@ -111,6 +111,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Allocator that can be used
         alloc: std.mem.Allocator,
 
+        /// Reusable scratch for mapping the cursor's logical column to its
+        /// visual column on bidi rows. Held across frames so a cursor sitting
+        /// on RTL text doesn't allocate every frame.
+        bidi_scratch: font.bidi.Scratch = .{},
+
         /// This mutex must be held whenever any state used in `drawFrame` is
         /// being modified, and also when it's being accessed in `drawFrame`.
         draw_mutex: std.Io.Mutex = .init,
@@ -868,6 +873,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.font_shaper.deinit();
             self.font_shaper_cache.deinit(self.alloc);
+            self.bidi_scratch.deinit(self.alloc);
 
             self.config.deinit();
             self.api.deinit();
@@ -2788,6 +2794,34 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // we don't render a cursor.
                 const style = cursor_style_ orelse break :cursor;
 
+                // Translate the cursor's logical column to the visual column
+                // where its glyph is drawn, so the block/bar cursor lands on
+                // the correct cell on bidi-reordered rows. Wide-character tails
+                // move back to the head first, in logical (storage) space.
+                // Computed after the early-outs above so a suppressed cursor
+                // (e.g. during IME preedit) does no work, and via the reusable
+                // scratch so a cursor on RTL text doesn't allocate each frame.
+                //
+                // The cursor row's layout is re-resolved here rather than cached across
+                // frames: there is no cheap invalidation key for row content at this
+                // point (hashing the row costs the same order of work as resolving it),
+                // resolution is zero-alloc in steady state via the scratch, and the
+                // cost is bounded by one row. Revisit only with profiling evidence.
+                const cursor_visual_x: terminal.size.CellCountInt = cursor_visual_x: {
+                    const logical_x = if (cursor_vp.wide_tail)
+                        cursor_vp.x -| 1
+                    else
+                        cursor_vp.x;
+                    if (!self.config.bidi) break :cursor_visual_x logical_x;
+                    const cursor_row_cells = state.row_data.items(.cells)[cursor_vp.y].items(.raw);
+                    break :cursor_visual_x font.bidi.visualForLogicalScratch(
+                        &self.bidi_scratch,
+                        self.alloc,
+                        cursor_row_cells,
+                        logical_x,
+                    );
+                };
+
                 // Determine the cursor color.
                 const cursor_color = cursor_color: {
                     // If an explicit cursor color was set by OSC 12, use that.
@@ -2831,6 +2865,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     &state.cursor,
                     style,
                     cursor_color,
+                    cursor_visual_x,
                 );
 
                 // If the cursor is visible then we set our uniforms.
@@ -2838,13 +2873,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     const wide = state.cursor.cell.wide;
 
                     self.uniforms.cursor_pos = .{
-                        // If we are a spacer tail of a wide cell, our cursor needs
-                        // to move back one cell. The saturate is to ensure we don't
-                        // overflow but this shouldn't happen with well-formed input.
-                        switch (wide) {
-                            .narrow, .spacer_head, .wide => cursor_vp.x,
-                            .spacer_tail => cursor_vp.x -| 1,
-                        },
+                        // The visual column already accounts for the wide-tail
+                        // step-back (in logical space) and bidi reordering, so
+                        // the cell the shader inverts matches the drawn cursor.
+                        cursor_visual_x,
                         @intCast(cursor_vp.y),
                     };
 
@@ -3577,22 +3609,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             cursor_state: *const terminal.RenderState.Cursor,
             cursor_style: renderer.CursorStyle,
             cursor_color: terminal.color.RGB,
+            visual_x: terminal.size.CellCountInt,
         ) void {
             const cursor_vp = cursor_state.viewport orelse return;
 
-            // Add the cursor. We render the cursor over the wide character if
-            // we're on the wide character tail.
-            const wide, const x = cell: {
-                // The cursor goes over the screen cursor position.
-                if (!cursor_vp.wide_tail) break :cell .{
-                    cursor_state.cell.wide == .wide,
-                    cursor_vp.x,
-                };
-
-                // If we're part of a wide character, we move the cursor back
-                // to the actual character.
-                break :cell .{ true, cursor_vp.x - 1 };
-            };
+            // Whether the cursor covers a wide character. The horizontal
+            // position (visual_x) is computed by the caller: it already
+            // accounts for the wide-character-tail step-back and for bidi
+            // logical->visual reordering, so we just draw at visual_x.
+            const wide = if (cursor_vp.wide_tail)
+                true
+            else
+                cursor_state.cell.wide == .wide;
+            const x = visual_x;
 
             const alpha: u8 = if (!self.focused) 255 else alpha: {
                 const alpha = 255 * self.config.cursor_opacity;

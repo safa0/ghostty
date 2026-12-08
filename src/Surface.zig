@@ -71,6 +71,10 @@ id: u64,
 /// Allocator
 alloc: Allocator,
 
+/// Reusable scratch for visual<->logical column mapping on mouse paths.
+/// Only touched on the app thread under renderer_state.mutex.
+bidi_scratch: font.bidi.Scratch = .{},
+
 /// The app that this surface is attached to.
 app: *App,
 
@@ -311,6 +315,7 @@ const DerivedConfig = struct {
     clipboard_write: configpkg.ClipboardAccess,
     clipboard_trim_trailing_spaces: bool,
     clipboard_paste_protection: bool,
+    bidi: bool,
     clipboard_paste_bracketed_safe: bool,
     clipboard_codepoint_map: configpkg.Config.RepeatableClipboardCodepointMap,
     copy_on_select: configpkg.CopyOnSelect,
@@ -392,6 +397,7 @@ const DerivedConfig = struct {
             .clipboard_write = config.@"clipboard-write",
             .clipboard_trim_trailing_spaces = config.@"clipboard-trim-trailing-spaces",
             .clipboard_paste_protection = config.@"clipboard-paste-protection",
+            .bidi = config.bidi,
             .clipboard_paste_bracketed_safe = config.@"clipboard-paste-bracketed-safe",
             .clipboard_codepoint_map = try config.@"clipboard-codepoint-map".clone(alloc),
             .copy_on_select = config.@"copy-on-select",
@@ -873,6 +879,7 @@ pub fn deinit(self: *Surface) void {
     // Clean up our render state
     if (self.renderer_state.preedit) |p| self.alloc.free(p.codepoints);
     self.alloc.destroy(self.renderer_state.mutex);
+    self.bidi_scratch.deinit(self.alloc);
     self.config.deinit();
 
     log.info("surface closed id={x}", .{self.id});
@@ -1263,7 +1270,9 @@ fn selectionScrollTick(self: *Surface) !void {
     const t: *terminal.Terminal = self.renderer_state.terminal;
 
     const selection = self.mouse.selection_gesture.autoscrollTick(t, .{
-        .viewport = pos_vp,
+        // Logical column so autoscroll selection covers the right characters
+        // on bidi rows; xpos/ypos stay raw pixels for the autoscroll geometry.
+        .viewport = self.viewportVisualToLogical(pos_vp),
         .xpos = pos.x,
         .ypos = pos.y,
         .rectangle = SurfaceMouse.isRectangleSelectState(self.mouse.mods),
@@ -1641,6 +1650,12 @@ fn modsChanged(self: *Surface, mods: input.Mods) void {
 /// at which this is called may matter for the correctness of other
 /// mouse events (see cursorPosCallback) but this is shared logic
 /// for multiple events.
+///
+/// pos_vp must be a LOGICAL (storage-order) viewport point, i.e. already
+/// mapped through viewportVisualToLogical. It is cached in mouse.link_point,
+/// compared against click pins (which are storage-order), and published to
+/// renderer_state.mouse.point, which the renderer resolves as a storage
+/// column. Passing a visual point would target the wrong cell on bidi rows.
 fn mouseRefreshLinks(
     self: *Surface,
     pos: apprt.CursorPos,
@@ -2889,7 +2904,7 @@ pub fn keyCallback(
             defer self.renderer_state.mutex.unlock(global.io());
             self.mouseRefreshLinks(
                 pos,
-                self.posToViewport(pos.x, pos.y),
+                self.viewportVisualToLogical(self.posToViewport(pos.x, pos.y)),
                 self.mouse.over_link,
             ) catch |err| {
                 log.warn("failed to refresh links err={}", .{err});
@@ -4008,7 +4023,9 @@ pub fn mouseButtonCallback(
         // gesture can conservatively treat the release as having moved away
         // from the pressed cell.
         const release_pin: ?terminal.Pin = if (release_pos) |pos| pin: {
-            const release_vp = self.posToViewport(pos.x, pos.y);
+            const release_vp = self.viewportVisualToLogical(
+                self.posToViewport(pos.x, pos.y),
+            );
             break :pin self.io.terminal.screens.active.pages.pin(.{ .viewport = .{
                 .x = release_vp.x,
                 .y = release_vp.y,
@@ -4115,7 +4132,9 @@ pub fn mouseButtonCallback(
 
         const pos = try self.rt_surface.getCursorPos();
         const pin = pin: {
-            const pt_viewport = self.posToViewport(pos.x, pos.y);
+            const pt_viewport = self.viewportVisualToLogical(
+                self.posToViewport(pos.x, pos.y),
+            );
             const pin = screen.pages.pin(.{
                 .viewport = .{
                     .x = pt_viewport.x,
@@ -4215,7 +4234,9 @@ pub fn mouseButtonCallback(
         const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
         const pos = try self.rt_surface.getCursorPos();
         const pin = pin: {
-            const pt_viewport = self.posToViewport(pos.x, pos.y);
+            const pt_viewport = self.viewportVisualToLogical(
+                self.posToViewport(pos.x, pos.y),
+            );
             const pin = screen.pages.pin(.{
                 .viewport = .{
                     .x = pt_viewport.x,
@@ -4338,7 +4359,7 @@ fn maybePromptClick(self: *Surface) !bool {
 
     // Get the pin for our mouse click.
     const pos = try self.rt_surface.getCursorPos();
-    const pos_vp = self.posToViewport(pos.x, pos.y);
+    const pos_vp = self.viewportVisualToLogical(self.posToViewport(pos.x, pos.y));
     const click_pin: terminal.Pin = pin: {
         const pin = screen.pages.pin(.{
             .viewport = .{
@@ -4462,7 +4483,9 @@ fn linkAtPos(
     // Convert our cursor position to a screen point.
     const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
     const mouse_pin: terminal.Pin = mouse_pin: {
-        const point = self.posToViewport(pos.x, pos.y);
+        const point = self.viewportVisualToLogical(
+            self.posToViewport(pos.x, pos.y),
+        );
         const pin = screen.pages.pin(.{ .viewport = point }) orelse {
             log.warn("failed to get pin for clicked point", .{});
             return null;
@@ -4766,6 +4789,13 @@ pub fn cursorPosCallback(
         try self.queueRender();
     }
 
+    // The mouse cell in logical (storage-order) columns on bidi rows. Link
+    // handling (the link_point cache, mouseRefreshLinks) and selection work
+    // in logical space so they address the cell drawn under the pointer.
+    // Mouse reporting stays unmapped (see viewportVisualToLogical's doc
+    // comment) and uses the raw position.
+    const pos_log = self.viewportVisualToLogical(pos_vp);
+
     // Handle link hovering
     // We refresh links when
     // 1. we were previously over a link
@@ -4778,13 +4808,13 @@ pub fn cursorPosCallback(
     // 2. mouse reporting is on and we are not reporting shift to the terminal
     if ((over_link or
         self.mouse.link_point == null or
-        (self.mouse.link_point != null and !self.mouse.link_point.?.eql(pos_vp))) and
+        (self.mouse.link_point != null and !self.mouse.link_point.?.eql(pos_log))) and
         (self.io.terminal.flags.mouse_event == .none or
             (self.mouse.mods.shift and !self.mouseShiftCapture(false))))
     {
         // If we were previously over a link, we always update. We do this so that if the text
         // changed underneath us, even if the mouse didn't move, we update the URL hints and state
-        try self.mouseRefreshLinks(pos, pos_vp, over_link);
+        try self.mouseRefreshLinks(pos, pos_log, over_link);
     }
 
     // Do a mouse report
@@ -4834,12 +4864,14 @@ pub fn cursorPosCallback(
         // All roads lead to requiring a re-render at this point.
         try self.queueRender();
 
-        // Convert to points
+        // The drag position (pos_log) maps to a logical cell so the
+        // selection covers the right characters (and copies in logical
+        // order) on bidi-reordered rows.
         const screen: *terminal.Screen = t.screens.active;
         const pin = screen.pages.pin(.{
             .viewport = .{
-                .x = pos_vp.x,
-                .y = pos_vp.y,
+                .x = pos_log.x,
+                .y = pos_log.y,
             },
         }) orelse {
             if (comptime std.debug.runtime_safety) unreachable;
@@ -4910,6 +4942,51 @@ pub fn posToViewport(self: Surface, xpos: f64, ypos: f64) terminal.point.Coordin
     const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = xpos, .y = ypos } };
     const grid = coord.convert(.grid, self.size).grid;
     return .{ .x = grid.x, .y = grid.y };
+}
+
+/// Convert a viewport coordinate whose `x` is a VISUAL column (as returned by
+/// posToViewport) into one whose `x` is the LOGICAL (storage) column, undoing
+/// the row's bidi reordering. Selection and link hit-testing use this so a
+/// click maps to the character the user sees under the pointer, and so copied
+/// text comes out in logical order. Left-to-right rows take the identity fast
+/// path. `y` is unchanged.
+///
+/// Requires the renderer mutex to be held: it reads terminal cells and
+/// mutates the surface's bidi scratch.
+///
+/// Known limitations:
+/// - A drag selection is a single logical min..max range; endpoints in
+///   different directional runs select a logical range that differs from
+///   the visually swept cells. Correct within one directional run.
+/// - Word (double-click) and line (triple-click) selection expand in
+///   LOGICAL space from the clicked cell: on a bidi row the highlighted
+///   word is the logical word under the pointer, whose cells may be
+///   visually discontiguous from the click position's neighbors.
+/// - Mouse REPORTING to applications (mouseReport) deliberately stays in
+///   grid (storage/logical == unreordered) coordinates: applications
+///   address the grid they wrote, not the reordered presentation. This
+///   matches the terminal-model view that bidi is presentation-only
+///   (ECMA TR/53 "implicit" handling); revisit if TUI apps that do their
+///   own bidi expect otherwise.
+fn viewportVisualToLogical(
+    self: *Surface,
+    point: terminal.point.Coordinate,
+) terminal.point.Coordinate {
+    if (!self.config.bidi) return point;
+    const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
+    const row_pin = screen.pages.pin(.{ .viewport = .{
+        .x = 0,
+        .y = point.y,
+    } }) orelse return point;
+    return .{
+        .x = font.bidi.logicalForVisualScratch(
+            &self.bidi_scratch,
+            self.alloc,
+            row_pin.cells(.all),
+            point.x,
+        ),
+        .y = point.y,
+    };
 }
 
 /// Scroll to the bottom of the viewport.
