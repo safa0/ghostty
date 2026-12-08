@@ -3365,7 +3365,7 @@ fn testShaperWithDiscoveredFont(alloc: Allocator, font_req: [:0]const u8) !TestS
     };
 }
 
-test "shape arabic lam-alef fills every cell (no ligature gap)" {
+test "shape arabic lam-alef ligature stays joined to its right neighbour" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
@@ -3393,16 +3393,14 @@ test "shape arabic lam-alef fills every cell (no ligature gap)" {
         count += 1;
         try testing.expect(run.rtl);
         const cells = try shaper.shape(run);
-        // All four cells must be covered: with the RTL feature set disabling
-        // rlig/liga, the lam-alef ligature (ل+ا) must not collapse two grid
-        // cells into one glyph and leave a blank column.
-        try testing.expectEqual(@as(usize, 4), cells.len);
-        var seen: [4]bool = @splat(false);
-        for (cells) |cell| {
-            try testing.expect(cell.x < 4);
-            seen[cell.x] = true;
-        }
-        for (seen) |v| try testing.expect(v);
+        // CoreText does not honour rlig=0 (HarfBuzz does), so lam-alef stays
+        // one ligature glyph. It must sit in lam's column (visual 2) so it
+        // still joins seen (visual 3) on its right; alef's column (visual 1)
+        // is left empty on the ligature's non-joining side, and meem is at 0.
+        try testing.expectEqual(@as(usize, 3), cells.len);
+        try testing.expectEqual(@as(u16, 0), cells[0].x);
+        try testing.expectEqual(@as(u16, 2), cells[1].x);
+        try testing.expectEqual(@as(u16, 3), cells[2].x);
     }
     try testing.expectEqual(@as(usize, 1), count);
 }
