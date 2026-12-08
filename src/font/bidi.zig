@@ -70,6 +70,27 @@ pub fn rowLen(cells: []const terminal.page.Cell) usize {
     return 0;
 }
 
+/// SIMD quick reject for `needsBidi`: false when every cell's codepoint
+/// field is below 0x400 (so below `threshold`). Reads the field regardless of
+/// content tag, so a bg-colour cell can only cause a false positive, which
+/// the precise loop in `needsBidi` then rejects. This runs on every row of
+/// every frame, so it is written to vectorize.
+fn maybeBidi(cells: []const terminal.page.Cell) bool {
+    comptime assert(@bitSizeOf(terminal.page.Cell) == 64);
+    comptime assert(@bitOffsetOf(terminal.page.Cell, "content") == 2);
+    comptime assert(0x400 <= threshold);
+    const raw: []const u64 = @ptrCast(cells);
+    // Codepoint bits 10..20 of the content field (cell bits 12..22).
+    const mask: u64 = 0x7FF << 12;
+    const N = 8;
+    var acc: @Vector(N, u64) = @splat(0);
+    var i: usize = 0;
+    while (i + N <= raw.len) : (i += N) acc |= @as(@Vector(N, u64), raw[i..][0..N].*);
+    var rest: u64 = @reduce(.Or, acc);
+    while (i < raw.len) : (i += 1) rest |= raw[i];
+    return rest & mask != 0;
+}
+
 /// True if any cell in the (already length-trimmed) slice can trigger bidi
 /// reordering. When false, the caller can skip the UAX #9 pass entirely.
 ///
@@ -89,6 +110,8 @@ pub fn rowLen(cells: []const terminal.page.Cell) usize {
 /// — so L2 reverses nothing and itijah returns the identity mapping. CJK,
 /// emoji, and other >= 0x0590 LTR/neutral scripts stay on the fast path.
 pub fn needsBidi(cells: []const terminal.page.Cell) bool {
+    if (!maybeBidi(cells)) return false;
+
     for (cells) |cell| {
         const cp = cellCodepoint(cell);
         if (cp < threshold) continue;
@@ -692,4 +715,18 @@ test "box-drawing border keeps RTL segments on their own side" {
     for (expected, 0..) |v, l| {
         try testing.expectEqual(v, visualForLogical(alloc, cells[0..], @intCast(l)));
     }
+}
+
+test "maybeBidi quick reject" {
+    var cells: [19]Cell = @splat(Cell.init('a'));
+    try testing.expect(!maybeBidi(cells[0..]));
+    try testing.expect(!maybeBidi(cells[0..0]));
+    for (0..cells.len) |i| {
+        var c = cells;
+        c[i] = Cell.init(0x0627);
+        try testing.expect(maybeBidi(c[0..]));
+        try testing.expect(needsBidi(c[0..]));
+    }
+    cells[3] = Cell.init(0x03A9); // Greek, below 0x400
+    try testing.expect(!maybeBidi(cells[0..]));
 }
