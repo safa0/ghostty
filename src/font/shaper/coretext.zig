@@ -2951,6 +2951,25 @@ fn testRtlRunCount(
     return .{ .count = count, .rtl = rtl };
 }
 
+test "shape RTL word keeps one run across a mid-word style change" {
+    const alloc = std.testing.allocator;
+    // Inverse video / fg colour on one letter (Claude Code's cursor) must not
+    // split the word, or the letters on each side lose their joining.
+    for ([_][]const u8{
+        "\u{0639}\u{0644}\x1b[7m\u{064A}\x1b[0m\u{0643}\u{0645}",
+        "\u{0639}\u{0644}\x1b[31m\u{064A}\x1b[0m\u{0643}\u{0645}",
+    }) |str| {
+        const r = try testRtlRunCount(alloc, str, .{});
+        try std.testing.expectEqual(@as(usize, 1), r.count);
+        try std.testing.expectEqual(@as(usize, 1), r.rtl);
+    }
+}
+
+test "shape RTL word keeps one run with the cursor inside it" {
+    const r = try testRtlRunCount(std.testing.allocator, "\u{0639}\u{0644}\u{064A}\u{0643}\u{0645}", .{ .cursor_x = 2 });
+    try std.testing.expectEqual(@as(usize, 1), r.count);
+}
+
 test "shape with bidi disabled keeps every run LTR" {
     const r = try testRtlRunCount(std.testing.allocator, "Hello \u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", .{ .bidi = false });
     try std.testing.expectEqual(@as(usize, 0), r.rtl);
