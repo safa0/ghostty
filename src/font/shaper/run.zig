@@ -154,12 +154,14 @@ pub const RunIterator = struct {
                 // differ. (A selection that straddles a direction boundary is
                 // not logically contiguous; we split at the logical edge, which
                 // is correct within a single directional run.)
-                if (self.opts.selection) |bounds| {
+                // RTL runs don't split here: colours are painted per cell, and
+                // a split would break Arabic-script joining.
+                if (!rtl) if (self.opts.selection) |bounds| {
                     if (j > self.i) {
                         if (bounds[0] > 0 and logical_j == bounds[0]) break;
                         if (bounds[1] > 0 and logical_j == bounds[1] + 1) break;
                     }
-                }
+                };
 
                 // If our cell attributes are changing, then we split the run.
                 // This prevents a single glyph for ">=" to be rendered with
@@ -194,10 +196,22 @@ pub const RunIterator = struct {
 
                     // If the style is exactly the change then fast path out.
                     if (prev_cell.style_id == cell.style_id) break :style_change;
+                    const cell_style: terminal.Style = if (cell.hasStyling()) styles[logical_j] else .{};
+
+                    // In RTL runs only a font-face change may split the run.
+                    // Colour, inverse and decoration changes are painted per
+                    // cell by the renderer, and splitting would break
+                    // Arabic-script joining mid-word (e.g. Claude Code's
+                    // inverse-video cursor; reported on #11079).
+                    if (rtl) {
+                        if (fontStyleForStyle(cell_style) != run_font_style) break;
+                        break :style_change;
+                    }
+
                     // The style is different. We allow differing background
                     // styles but any other change results in a new run.
                     const c1 = comparableStyle(style);
-                    const c2 = comparableStyle(if (cell.hasStyling()) styles[logical_j] else .{});
+                    const c2 = comparableStyle(cell_style);
                     if (!c1.eql(c2)) break;
                 }
 
@@ -209,7 +223,8 @@ pub const RunIterator = struct {
                 // cell whose logical index is cursor_x (start_logical is the
                 // logical index of the run's first visual cell). On an LTR row
                 // logical == visual, so this reduces to the original checks.
-                if (!cell.hasGrapheme()) {
+                // RTL runs don't split at the cursor (it would break joining).
+                if (!rtl and !cell.hasGrapheme()) {
                     if (self.opts.cursor_x) |cursor_x| {
                         if (start_logical == cursor_x and j == self.i + 1) break;
                         if (start_logical != cursor_x and logical_j == cursor_x) {

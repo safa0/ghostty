@@ -2736,6 +2736,64 @@ test "shape LTR neutral RTL splits and sets direction" {
     try testing.expect(runs[1].offset > 0);
 }
 
+fn testRtlRunCount(
+    alloc: Allocator,
+    str: []const u8,
+    opts: struct { cursor_x: ?usize = null, bidi: bool = true },
+) !struct { count: usize, rtl: usize } {
+    var testdata = try testShaperWithFont(alloc, .arabic);
+    defer testdata.deinit();
+
+    var t = try terminal.Terminal.init(std.testing.io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice(str);
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var it = testdata.shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+        .cursor_x = opts.cursor_x,
+        .bidi = opts.bidi,
+    });
+    var count: usize = 0;
+    var rtl: usize = 0;
+    while (try it.next(alloc)) |run| {
+        count += 1;
+        if (run.rtl) rtl += 1;
+        _ = try testdata.shaper.shape(run);
+    }
+    return .{ .count = count, .rtl = rtl };
+}
+
+test "shape RTL word keeps one run across a mid-word style change" {
+    const alloc = std.testing.allocator;
+    // Inverse video / fg colour on one letter (Claude Code's cursor) must not
+    // split the word, or the letters on each side lose their joining.
+    for ([_][]const u8{
+        "\u{0639}\u{0644}\x1b[7m\u{064A}\x1b[0m\u{0643}\u{0645}",
+        "\u{0639}\u{0644}\x1b[31m\u{064A}\x1b[0m\u{0643}\u{0645}",
+    }) |str| {
+        const r = try testRtlRunCount(alloc, str, .{});
+        try std.testing.expectEqual(@as(usize, 1), r.count);
+        try std.testing.expectEqual(@as(usize, 1), r.rtl);
+    }
+}
+
+test "shape RTL word keeps one run with the cursor inside it" {
+    const r = try testRtlRunCount(std.testing.allocator, "\u{0639}\u{0644}\u{064A}\u{0643}\u{0645}", .{ .cursor_x = 2 });
+    try std.testing.expectEqual(@as(usize, 1), r.count);
+}
+
+test "shape with bidi disabled keeps every run LTR" {
+    const r = try testRtlRunCount(std.testing.allocator, "Hello \u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", .{ .bidi = false });
+    try std.testing.expectEqual(@as(usize, 0), r.rtl);
+}
+
 test "shape hebrew RTL" {
     const testing = std.testing;
     const alloc = testing.allocator;

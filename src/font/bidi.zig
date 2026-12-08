@@ -107,6 +107,14 @@ pub fn needsBidi(cells: []const terminal.page.Cell) bool {
     return false;
 }
 
+/// Box-drawing verticals that split a row into panes or table columns.
+fn isSegmentBorder(cp: u21) bool {
+    return switch (cp) {
+        0x2502, 0x2503, 0x2506, 0x2507, 0x250A, 0x250B, 0x2551, 0x23B8, 0x23B9 => true,
+        else => false,
+    };
+}
+
 const Direction = enum { logical_to_visual, visual_to_logical };
 
 fn translate(
@@ -209,10 +217,19 @@ pub fn resolveRowLayoutScratch(
         // shares a bidi class (hence embedding level) and stays adjacent
         // through reordering; the post-process below then fixes the
         // intra-pair order.
+        //
+        // A box-drawing vertical (tmux/vim/herdr pane border, TUI table
+        // column) becomes LRM: a strong-L, zero-width mark. Under our LTR
+        // base this makes each stretch between borders behave as its own
+        // paragraph, so RTL text never swaps across a border. Idea from
+        // LordVersA's rtl-support branch (ghostty-org/ghostty#11079).
+        const cp = cellCodepoint(cell);
         scratch.codepoints.items[i] = if (cell.wide == .spacer_tail and i > 0)
             scratch.codepoints.items[i - 1]
+        else if (isSegmentBorder(cp))
+            0x200E
         else
-            cellCodepoint(cell);
+            cp;
     }
 
     const view = try itijah.resolveVisualLayoutScratch(
@@ -656,5 +673,23 @@ test "alternating direction row round-trips at width" {
             @as(u16, @intCast(v)),
             visualForLogicalScratch(&scratch2, alloc, cells[0..], @intCast(i)),
         );
+    }
+}
+
+test "box-drawing border keeps RTL segments on their own side" {
+    const alloc = testing.allocator;
+    // [alef][bet][│][gimel][dalet]: each side reverses in place; without the
+    // border split the neutral │ would join both sides into one RTL run and
+    // swap them across the border.
+    const cells = [_]Cell{
+        Cell.init(0x05D0),
+        Cell.init(0x05D1),
+        Cell.init(0x2502),
+        Cell.init(0x05D2),
+        Cell.init(0x05D3),
+    };
+    const expected = [_]u16{ 1, 0, 2, 4, 3 };
+    for (expected, 0..) |v, l| {
+        try testing.expectEqual(v, visualForLogical(alloc, cells[0..], @intCast(l)));
     }
 }
